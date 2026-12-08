@@ -90,6 +90,7 @@
         "description": "Entities you build from this controller's values. {count} at the moment, saved in `{path}`.",
         "menu_options": {
           "custom_onoff_add": "Add on/off entity",
+          "custom_writable_add": "Make a reading writable",
           "custom_climate_add": "Add thermostat",
           "custom_water_heater_add": "Add water heater",
           "custom_edit": "Edit or remove",
@@ -119,6 +120,28 @@
           "name": "Name"
         }
       },
+      "custom_writable_add": {
+        "title": "Make a reading writable",
+        "description": "For a reading that the catalog lists as a status only, but your controller acts on when it is written: one with named values, such as Aus/Ein, or an on/off reading (a binary sensor). You get a select or a switch next to the reading; the reading stays as it is.\n\nA write here goes past the logic of the control panel: nothing ends such a state by itself or switches another one off. Whether the controller acts on it is for you to try.\n\nChoose the device first.",
+        "data": {
+          "device": "Device"
+        }
+      },
+      "custom_writable_value": {
+        "title": "Make a reading writable",
+        "description": "Choose the reading; type to search. Disabled values are not listed: enable one first if you need it.",
+        "data": {
+          "entity": "Reading"
+        }
+      },
+      "custom_writable_details": {
+        "title": "Make a reading writable",
+        "description": "{source}",
+        "data": {
+          "kind": "Becomes",
+          "name": "Name"
+        }
+      },
       "custom_edit": {
         "title": "Edit or remove",
         "data": {
@@ -131,6 +154,15 @@
         "data": {
           "on_value": "\"On\" means",
           "device_class": "Device class",
+          "name": "Name",
+          "remove": "Remove this entity"
+        }
+      },
+      "custom_edit_writable": {
+        "title": "Edit writable reading",
+        "description": "{source}",
+        "data": {
+          "kind": "Becomes",
           "name": "Name",
           "remove": "Remove this entity"
         }
@@ -208,7 +240,22 @@
         "menu_options": {
           "controller_save": "Save the controller's values",
           "controller_restore": "Compare and restore",
-          "custom_backup": "Download or upload the file"
+          "custom_backup": "Download or upload the file",
+          "controller_command": "Reset and restart"
+        }
+      },
+      "controller_command": {
+        "title": "Reset and restart",
+        "description": "The controller's own one-shot commands. Choosing one sends nothing yet: the next step asks first.",
+        "data": {
+          "command": "Command"
+        }
+      },
+      "controller_command_confirm": {
+        "title": "Send this command?",
+        "description": "**{command}**\n\nThe controller carries it out at once, and it cannot be taken back from here. A reset replaces what was set on the controller with the delivered values; *Compare and restore* writes back what was saved before.\n\n{note}",
+        "data": {
+          "confirm": "Yes, send this command to the controller"
         }
       },
       "controller_save": {
@@ -257,6 +304,7 @@
       "custom_applied_notes": "Applied: {count} custom entities. The integration reloads.\n\nNot used:\n\n{skipped}\n\n{saved}",
       "custom_unchanged": "The file is in place. The {count} custom entities in it are the ones already set up, so the integration does not reload.\n\n{saved}",
       "custom_onoff_none": "There is no enabled value with two named states left that does not have an on/off entity.",
+      "custom_writable_none": "There is no enabled reading with named values and no enabled binary sensor left that is not writable already.",
       "custom_not_loaded": "The controller is not set up right now. Try again once it is running.",
       "custom_empty": "There are no custom entities yet.",
       "custom_rejected": "Not saved: {reason}",
@@ -266,12 +314,15 @@
       "controller_restored": "{written} values were set back.",
       "controller_restored_notes": "{written} values were set back.\n\nNot written:\n\n{refused}",
       "controller_unreadable": "The controller could not be read: {error}",
-      "controller_later": "The file is in place. Nothing was written to the controller."
+      "controller_later": "The file is in place. Nothing was written to the controller.",
+      "controller_command_sent": "The controller accepted the command: {command}.\n\nAfter a reset, *Controller settings → Compare and restore* shows what changed and sets it back.",
+      "controller_command_failed": "The command was not carried out ({command}): {error}"
     },
     "error": {
       "custom_invalid": "This is not a custom entities file: it must be YAML with sections such as onoff:.",
       "custom_mode_foreign": "Choose a select of this controller: its values are what the modes are mapped by.",
-      "custom_modes_empty": "Map at least one mode."
+      "custom_modes_empty": "Map at least one mode.",
+      "command_not_confirmed": "Nothing was sent. Tick the box to send the command, or close the dialog."
     }
   },
   "entity": {
@@ -498,15 +549,20 @@
     "identify_failed": "The controller could not be asked which one it is. Check the port and the wiring, or carry on and build a catalog for all controllers.",
     "identify_foreign": "### System id {system_id}\nThis controller speaks a protocol OptoV does not drive, so a catalog for it would not help. See docs/protocols.md.",
     "custom_kind_onoff": "on/off",
+    "custom_kind_writable": "writable reading",
     "custom_kind_climate": "thermostat",
     "custom_kind_water_heater": "water heater",
+    "writable_as_select": "Select with the controller's names",
+    "writable_as_switch": "Switch, on = {state}",
     "saved_from_other": "The file was saved from another controller ({controller}).",
     "save_first": "Nothing has been saved for this controller yet.",
     "save_replaces": "**This replaces the save from {saved}, which differs from the controller in {count} values.** That save is kept as the previous one. If the controller was reset or changed and you want the old values back, do not save: use Compare and restore.",
     "save_same": "The controller still holds what was saved on {saved}, so only the date changes.",
     "upload_saved": "It holds the controller's values as saved on {saved} ({count} values).",
     "upload_differs": "**Differences from the file that was here before: {count}.**",
-    "upload_same": "They are the same as in the file that was here before."
+    "upload_same": "They are the same as in the file that was here before.",
+    "command_saved": "The controller's values were last saved on {saved}. What was changed since then is not in that save.",
+    "command_not_saved": "**Nothing has been saved for this controller yet.** After a reset there is nothing to restore the settings from. Close this dialog and use *Save the controller's values* first."
   },
   "issues": {
     "catalog_behind": {

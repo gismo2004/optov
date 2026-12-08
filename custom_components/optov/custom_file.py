@@ -38,10 +38,12 @@ from .custom_entities import (
     SECTION_PREVIOUS,
     SECTION_SETTINGS,
     SECTION_WATER_HEATER,
+    SECTION_WRITABLE,
     assembled_unique_id,
     changed_settings,
     default_on_value,
     find_item,
+    find_reading,
     off_value,
     onoff_entity,
     parse_file,
@@ -52,6 +54,8 @@ from .custom_entities import (
     restored_by_default,
     settings_items,
     two_state_items,
+    writable_entity,
+    writable_readings,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -188,6 +192,52 @@ def resolve_onoff(
                 entry[KEY_DEVICE_CLASS],
                 entry[KEY_NAME],
             )
+        )
+    return resolved, skipped
+
+
+def _known_values(item: dict[str, Any]) -> str:
+    return ", ".join(f"{v} = {item['options'][v]}" for v in sorted(item["options"]))
+
+
+def resolve_writable(
+    hass: HomeAssistant, coordinator: Any, entry_id: str, entries: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Turn writable entries into entities of this controller's readings.
+
+    Only a reading qualifies: a setting is writable already. Returns the resolved entries and
+    what was skipped.
+    """
+    planned = _planned_ids(coordinator, writable_readings(coordinator.profile))
+    resolved: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    for entry in entries:
+        value = entry[KEY_VALUE]
+        where = f"{SECTION_WRITABLE} {value}"
+        item_id = own_item_id(hass, coordinator, entry_id, value, planned)
+        if item_id is None:
+            skipped.append(f"{where}: not an entity of this controller")
+            continue
+        item = find_reading(coordinator.profile, item_id)
+        if item is None:
+            skipped.append(
+                f"{where}: not a reading with named values or a binary sensor"
+            )
+            continue
+        on = entry[KEY_ON]
+        if on is not None and "options" not in item:
+            skipped.append(f"{where}: a binary sensor takes no 'on_value'")
+            continue
+        if on is not None and len(item["options"]) != 2:
+            skipped.append(
+                f"{where}: 'on_value' needs two states, this has {_known_values(item)}"
+            )
+            continue
+        if on is not None and on not in item["options"]:
+            skipped.append(f"{where}: 'on_value' must be one of {_known_values(item)}")
+            continue
+        resolved.append(
+            writable_entity(coordinator.stable_id, item, value, on, entry[KEY_NAME])
         )
     return resolved, skipped
 
@@ -329,6 +379,10 @@ def resolve_sections(
         hass, coordinator, entry_id, sections.get(SECTION_ONOFF, [])
     )
     custom = {SECTION_ONOFF: onoff}
+    custom[SECTION_WRITABLE], more = resolve_writable(
+        hass, coordinator, entry_id, sections.get(SECTION_WRITABLE, [])
+    )
+    skipped += more
     for section in (SECTION_CLIMATE, SECTION_WATER_HEATER):
         custom[section], more = resolve_assembled(
             hass, coordinator, entry_id, section, sections.get(section, [])
@@ -355,6 +409,21 @@ async def async_save(
                 "other": (other, item["options"][other]),
             }
         )
+    writable = []
+    for entity in custom.get(SECTION_WRITABLE, []):
+        item = entity["item"]
+        entry = {
+            KEY_VALUE: entity[KEY_VALUE],
+            KEY_ON: entity[KEY_ON],
+            KEY_NAME: entity[KEY_NAME],
+        }
+        if entity[KEY_ON] is None:
+            entry["labels"] = item.get("options")
+        else:
+            other = off_value(item, entity[KEY_ON])
+            entry["on_label"] = item["options"][entity[KEY_ON]]
+            entry["other"] = (other, item["options"][other])
+        writable.append(entry)
     assembled = {
         section: [
             {**entity, "labels": entity.get("options") or {}}
@@ -373,6 +442,7 @@ async def async_save(
             await async_read_settings(hass, coordinator.stable_id),
             await async_read_settings(hass, coordinator.stable_id, SECTION_PREVIOUS),
         ),
+        writable,
     )
     await hass.async_add_executor_job(
         write_text, custom_file_path(hass, coordinator.stable_id), text

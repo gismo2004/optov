@@ -112,8 +112,22 @@ class OptolinkEntity(CoordinatorEntity[OptolinkCoordinator]):
         return self._def.get("options", {}).get(raw, raw)
 
 
+def place_as_custom(
+    entity: OptolinkEntity, coordinator: OptolinkCoordinator, custom: dict[str, Any]
+) -> None:
+    """Give a reading the user made writable its own identity: the same value under its own
+    unique id, on the device that holds the custom entities."""
+    entity._attr_unique_id = custom["unique_id"]
+    entity._attr_name = custom[KEY_NAME]
+    entity._attr_device_info = coordinator.get_custom_device_info()
+    # The user asked for this one, so it is shown regardless of the source's tier.
+    entity._attr_entity_registry_enabled_default = True
+    entity._attr_entity_category = None
+
+
 class OptolinkOnOffEntity(OptolinkEntity):
-    """An on/off entity the user added for a two-state datapoint (custom_entities.py).
+    """An on/off entity the user added for a two-state datapoint (custom_entities.py), or the
+    switch of a reading they made writable.
 
     "On" is the raw value the user chose. It shows the datapoint's value under its own unique
     id, on the device that holds the custom entities rather than among the values.
@@ -124,7 +138,11 @@ class OptolinkOnOffEntity(OptolinkEntity):
     ) -> None:
         super().__init__(coordinator, entity["item"])
         self._on_value = int(entity[KEY_ON])
-        self._attr_unique_id = onoff_unique_id(coordinator.stable_id, self._def["id"])
+        # A writable entity brings its own id, so it can sit next to an on/off entity of the
+        # same value.
+        self._attr_unique_id = entity.get("unique_id") or onoff_unique_id(
+            coordinator.stable_id, self._def["id"]
+        )
         self._attr_name = entity[KEY_NAME]
         self._attr_device_info = coordinator.get_custom_device_info()
         # The user asked for this one, so it is shown regardless of the source's tier.

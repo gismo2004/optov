@@ -85,6 +85,7 @@ from .custom_entities import (
     KEY_ON,
     KEY_PRESETS,
     KEY_TARGET,
+    KEY_VALUE,
     KEY_WRITE,
     MODES,
     PRESETS_OFFERED,
@@ -92,15 +93,19 @@ from .custom_entities import (
     SECTION_CLIMATE,
     SECTION_ONOFF,
     SECTION_WATER_HEATER,
+    SECTION_WRITABLE,
     SECTIONS,
     check_device_class,
     default_on_value,
     device_classes,
     find_item,
+    find_reading,
     onoff_entity,
     saves_differ,
     shared_modes,
     two_state_items,
+    writable_entity,
+    writable_readings,
     write_values,
 )
 from .optolink import IDENT_ADDRESS, IDENT_LENGTH, OptolinkClient
@@ -112,6 +117,10 @@ CONF_CATALOG_FILE = "catalog_file"
 # Seconds between two poll cycles, as the setup and the settings take it.
 _SCAN_INTERVAL = vol.All(int, vol.Range(min=5, max=600))
 CONF_DELETE = "delete"
+# The kinds of custom entity the edit list names by their datapoint.
+BY_SOURCE = (SECTION_ONOFF, SECTION_WRITABLE)
+# In the dialog, a writable reading as a select; a switch is named by its on value.
+WRITABLE_SELECT = "select"
 
 
 def _when(saved: str | None) -> str:
@@ -739,6 +748,8 @@ class OptoVOptionsFlow(OptionsFlow):
         self._task: asyncio.Task[Any] | None = None
         self._failure = ""
         self._previous = False
+        # The one-shot command chosen, between its choice and the question about it.
+        self._command: dict[str, Any] | None = None
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -802,6 +813,7 @@ class OptoVOptionsFlow(OptionsFlow):
             step_id="custom",
             menu_options=[
                 "custom_onoff_add",
+                "custom_writable_add",
                 "custom_climate_add",
                 "custom_water_heater_add",
                 "custom_edit",
@@ -814,7 +826,10 @@ class OptoVOptionsFlow(OptionsFlow):
         )
 
     def _label(self, item: dict[str, Any]) -> str:
-        states = " / ".join(item["options"][v] for v in sorted(item["options"]))
+        options = item.get("options")
+        if not options:
+            return item["name"]
+        states = " / ".join(options[v] for v in sorted(options))
         return f"{item['name']}: {states}"
 
     def _onoff_candidates(self) -> dict[str, tuple[str, str | None]]:
@@ -824,19 +839,38 @@ class OptoVOptionsFlow(OptionsFlow):
         can be enabled first, or named in the file.
         """
         coordinator = self._coordinator()
-        eligible = {item["id"] for _, item in two_state_items(coordinator.profile)}
-        prefix = f"{coordinator.stable_id}_"
+        taken = {e["source"] for e in coordinator.custom[SECTION_ONOFF]}
+        return self._own_entities(
+            ("sensor", "select"),
+            {item["id"] for _, item in two_state_items(coordinator.profile)} - taken,
+        )
+
+    def _writable_candidates(self) -> dict[str, tuple[str, str | None]]:
+        """Enabled readings that can be made writable and are not yet, as above."""
+        coordinator = self._coordinator()
+        return self._own_entities(
+            ("sensor", "binary_sensor"),
+            {item["id"] for _, item in writable_readings(coordinator.profile)}
+            - coordinator.custom_writable,
+        )
+
+    def _own_entities(
+        self, domains: tuple[str, ...], item_ids: set[str]
+    ) -> dict[str, tuple[str, str | None]]:
+        """This controller's enabled entities of these datapoints: entity_id -> (datapoint,
+        device)."""
+        prefix = f"{self._coordinator().stable_id}_"
         found: dict[str, tuple[str, str | None]] = {}
         registry = er.async_get(self.hass)
         for reg_entry in er.async_entries_for_config_entry(
             registry, self.config_entry.entry_id
         ):
-            if reg_entry.domain not in ("sensor", "select") or reg_entry.disabled_by:
+            if reg_entry.domain not in domains or reg_entry.disabled_by:
                 continue
             if not reg_entry.unique_id.startswith(prefix):
                 continue
             item_id = reg_entry.unique_id[len(prefix) :]
-            if item_id in eligible and item_id not in coordinator.custom_sources:
+            if item_id in item_ids:
                 found[reg_entry.entity_id] = (item_id, reg_entry.device_id)
         return found
 
@@ -877,22 +911,28 @@ class OptoVOptionsFlow(OptionsFlow):
             vol.Required(KEY_NAME, default=name): TextSelector(),
         }
 
-    async def async_step_custom_onoff_add(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """First the device, so the next list holds only that device's values."""
+    async def _async_pick_device(
+        self,
+        step_id: str,
+        candidates: dict[str, tuple[str, str | None]],
+        none_reason: str,
+        user_input: dict[str, Any] | None,
+    ) -> ConfigFlowResult | None:
+        """First the device, so the next list holds only that device's values.
+
+        None once the device is known (`self._device`), which with a single device is at once.
+        """
         if self._coordinator() is None:
             return self.async_abort(reason="custom_not_loaded")
-        candidates = self._onoff_candidates()
         if not candidates:
-            return self.async_abort(reason="custom_onoff_none")
+            return self.async_abort(reason=none_reason)
         devices: dict[str, int] = {}
         for _, device_id in candidates.values():
             if device_id:
                 devices[device_id] = devices.get(device_id, 0) + 1
         if user_input is not None or len(devices) <= 1:
             self._device = (user_input or {}).get("device") or next(iter(devices), None)
-            return await self.async_step_custom_onoff_value()
+            return None
         registry = dr.async_get(self.hass)
         options = []
         for device_id, count in devices.items():
@@ -901,27 +941,33 @@ class OptoVOptionsFlow(OptionsFlow):
             options.append(SelectOptionDict(value=device_id, label=f"{name} ({count})"))
         options.sort(key=lambda o: o["label"].casefold())
         return self.async_show_form(
-            step_id="custom_onoff_add",
+            step_id=step_id,
             data_schema=vol.Schema({vol.Required("device"): _pick(options)}),
         )
 
-    async def async_step_custom_onoff_value(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """The value, from Home Assistant's own entity picker, which can be searched."""
-        candidates = self._onoff_candidates()
+    def _async_pick_value(
+        self,
+        step_id: str,
+        candidates: dict[str, tuple[str, str | None]],
+        none_reason: str,
+        user_input: dict[str, Any] | None,
+    ) -> ConfigFlowResult | None:
+        """The value, from Home Assistant's own entity picker, which can be searched.
+
+        None once it is chosen (`self._source`).
+        """
         if user_input is not None and user_input.get("entity") in candidates:
             self._source = user_input["entity"]
-            return await self.async_step_custom_onoff_details()
+            return None
         on_device = sorted(
             entity_id
             for entity_id, (_, device_id) in candidates.items()
             if self._device is None or device_id == self._device
         )
         if not on_device:
-            return self.async_abort(reason="custom_onoff_none")
+            return self.async_abort(reason=none_reason)
         return self.async_show_form(
-            step_id="custom_onoff_value",
+            step_id=step_id,
             data_schema=vol.Schema(
                 {
                     vol.Required("entity"): EntitySelector(
@@ -929,6 +975,30 @@ class OptoVOptionsFlow(OptionsFlow):
                     )
                 }
             ),
+        )
+
+    async def async_step_custom_onoff_add(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        candidates = self._onoff_candidates() if self._coordinator() else {}
+        return (
+            await self._async_pick_device(
+                "custom_onoff_add", candidates, "custom_onoff_none", user_input
+            )
+            or await self.async_step_custom_onoff_value()
+        )
+
+    async def async_step_custom_onoff_value(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        return (
+            self._async_pick_value(
+                "custom_onoff_value",
+                self._onoff_candidates(),
+                "custom_onoff_none",
+                user_input,
+            )
+            or await self.async_step_custom_onoff_details()
         )
 
     async def async_step_custom_onoff_details(
@@ -966,6 +1036,128 @@ class OptoVOptionsFlow(OptionsFlow):
             description_placeholders={"source": self._label(item)},
         )
 
+    # --- A reading made writable: the same three steps, then select or switch.
+
+    async def async_step_custom_writable_add(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        candidates = self._writable_candidates() if self._coordinator() else {}
+        return (
+            await self._async_pick_device(
+                "custom_writable_add", candidates, "custom_writable_none", user_input
+            )
+            or await self.async_step_custom_writable_value()
+        )
+
+    async def async_step_custom_writable_value(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        return (
+            self._async_pick_value(
+                "custom_writable_value",
+                self._writable_candidates(),
+                "custom_writable_none",
+                user_input,
+            )
+            or await self.async_step_custom_writable_details()
+        )
+
+    async def _async_writable_schema(
+        self, item: dict[str, Any], on: int | None, name: str
+    ) -> dict:
+        """What the reading becomes: a select, or for two states a switch on at one of them.
+
+        An on/off bit can only become a switch, so there is nothing to choose but the name.
+        """
+        name_field = {vol.Required(KEY_NAME, default=name): TextSelector()}
+        if "options" not in item:
+            return name_field
+        kinds = [
+            SelectOptionDict(
+                value=WRITABLE_SELECT,
+                label=await async_ui_text(self.hass, "writable_as_select"),
+            )
+        ]
+        if len(item["options"]) == 2:
+            kinds += [
+                SelectOptionDict(
+                    value=str(v),
+                    label=await async_ui_text(
+                        self.hass, "writable_as_switch", state=item["options"][v]
+                    ),
+                )
+                for v in sorted(item["options"])
+            ]
+        return {
+            vol.Required(
+                "kind", default=WRITABLE_SELECT if on is None else str(on)
+            ): _pick(kinds),
+            **name_field,
+        }
+
+    def _writable_from(
+        self, item: dict[str, Any], value: str, user_input: dict[str, Any]
+    ) -> dict[str, Any]:
+        kind = user_input.get("kind", WRITABLE_SELECT)
+        return writable_entity(
+            self._coordinator().stable_id,
+            item,
+            value,
+            None if kind == WRITABLE_SELECT else int(kind),
+            user_input[KEY_NAME],
+        )
+
+    async def async_step_custom_writable_details(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        coordinator = self._coordinator()
+        candidates = self._writable_candidates() if coordinator else {}
+        if self._source not in candidates:
+            return self.async_abort(reason="custom_not_loaded")
+        item = find_reading(coordinator.profile, candidates[self._source][0])
+        if user_input is not None:
+            return await self._async_save(
+                SECTION_WRITABLE,
+                [
+                    *self._entities(SECTION_WRITABLE),
+                    self._writable_from(item, self._source, user_input),
+                ],
+            )
+        return self.async_show_form(
+            step_id="custom_writable_details",
+            data_schema=vol.Schema(
+                await self._async_writable_schema(item, None, item["name"])
+            ),
+            description_placeholders={"source": self._label(item)},
+        )
+
+    async def async_step_custom_edit_writable(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        coordinator = self._coordinator()
+        writable = self._entities(SECTION_WRITABLE) if coordinator else []
+        current = next((e for e in writable if e["source"] == self._edit), None)
+        if current is None:
+            return self.async_abort(reason="custom_not_loaded")
+        item = current["item"]
+        if user_input is not None:
+            rest = [e for e in writable if e["source"] != self._edit]
+            if user_input.get("remove"):
+                return await self._async_save(SECTION_WRITABLE, rest)
+            return await self._async_save(
+                SECTION_WRITABLE,
+                [*rest, self._writable_from(item, current[KEY_VALUE], user_input)],
+            )
+        schema = await self._async_writable_schema(
+            item, current[KEY_ON], current[KEY_NAME]
+        )
+        schema[vol.Optional("remove", default=False)] = bool
+        return self.async_show_form(
+            step_id="custom_edit_writable",
+            data_schema=vol.Schema(schema),
+            description_placeholders={"source": self._label(item)},
+        )
+
     async def async_step_custom_edit(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -980,6 +1172,9 @@ class OptoVOptionsFlow(OptionsFlow):
             if section == SECTION_ONOFF:
                 self._edit = key
                 return await self.async_step_custom_edit_onoff()
+            if section == SECTION_WRITABLE:
+                self._edit = key
+                return await self.async_step_custom_edit_writable()
             current = next(
                 e for e in coordinator.custom[section] if e["unique_id"] == key
             )
@@ -993,10 +1188,11 @@ class OptoVOptionsFlow(OptionsFlow):
             self._draft[KEY_WRITE] = dict(current[KEY_WRITE])
             return await self.async_step_custom_assembled()
         kinds = await self._async_kind_names()
-        # An on/off entity is known by its datapoint, the others by their unique id.
+        # An on/off or writable entity is known by its datapoint, the others by their unique
+        # id.
         options = [
             SelectOptionDict(
-                value=f"{section}|{entity['source' if section == SECTION_ONOFF else 'unique_id']}",
+                value=f"{section}|{entity['source' if section in BY_SOURCE else 'unique_id']}",
                 label=f"{entity[KEY_NAME]} ({kinds[section]})",
             )
             for section, entities in coordinator.custom.items()
@@ -1292,12 +1488,87 @@ class OptoVOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Save what the controller holds, or set it back to what was saved."""
-        if self._coordinator() is None:
+        coordinator = self._coordinator()
+        if coordinator is None:
             return self.async_abort(reason="custom_not_loaded")
+        options = ["controller_save", "controller_restore", "custom_backup"]
+        if coordinator.profile.commands:
+            options.append("controller_command")
         return self.async_show_menu(
             step_id="controller",
-            menu_options=["controller_save", "controller_restore", "custom_backup"],
+            menu_options=options,
             description_placeholders={"path": self._path()},
+        )
+
+    async def async_step_controller_command(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Choose one of the controller's one-shot commands; nothing is sent here."""
+        coordinator = self._coordinator()
+        if coordinator is None:
+            return self.async_abort(reason="custom_not_loaded")
+        commands = {c["id"]: c for c in coordinator.profile.commands}
+        if user_input is not None:
+            self._command = commands.get(user_input["command"])
+            if self._command is not None:
+                return await self.async_step_controller_command_confirm()
+        return self.async_show_form(
+            step_id="controller_command",
+            data_schema=vol.Schema(
+                {
+                    vol.Required("command"): _pick(
+                        [
+                            SelectOptionDict(value=key, label=command["name"])
+                            for key, command in commands.items()
+                        ]
+                    )
+                }
+            ),
+        )
+
+    async def async_step_controller_command_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask before the command is sent, and say whether the settings were saved.
+
+        A reset cannot be taken back from here; what brings the settings back is a save made
+        before it, so the question says when the last one was made, or that there is none.
+        """
+        coordinator = self._coordinator()
+        command = self._command
+        if coordinator is None or command is None:
+            return self.async_abort(reason="custom_not_loaded")
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if user_input.get("confirm"):
+                try:
+                    await coordinator.async_run_command(command["id"])
+                except Exception as err:  # noqa: BLE001 - whatever stopped it, the dialog says so
+                    return self.async_abort(
+                        reason="controller_command_failed",
+                        description_placeholders={
+                            "command": command["name"],
+                            "error": str(err) or type(err).__name__,
+                        },
+                    )
+                return self.async_abort(
+                    reason="controller_command_sent",
+                    description_placeholders={"command": command["name"]},
+                )
+            errors["confirm"] = "command_not_confirmed"
+        saved = await custom_file.async_read_settings(
+            self.hass, coordinator.stable_id, SAVED_SECTIONS[0]
+        )
+        note = await async_ui_text(
+            self.hass,
+            "command_saved" if saved else "command_not_saved",
+            saved=_when((saved or {}).get("saved")),
+        )
+        return self.async_show_form(
+            step_id="controller_command_confirm",
+            data_schema=vol.Schema({vol.Required("confirm", default=False): bool}),
+            errors=errors,
+            description_placeholders={"command": command["name"], "note": note},
         )
 
     def _async_reading(

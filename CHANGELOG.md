@@ -10,6 +10,32 @@ commits.
 
 ## [Unreleased]
 
+### Added
+- A reading can be made writable: *Custom entities → Make a reading writable*, or the
+  `writable:` section of the custom entities file. For values the catalog lists as a status
+  only but the controller acts on when written, such as party and economy mode on older
+  controllers. A reading with named values becomes a select or a switch, a binary sensor a
+  switch, next to the reading, which stays as it is.
+- The controller's own reset and restart commands: *Controller settings → Reset and restart*.
+  All settings to the delivered state, the operating settings of a heating circuit, a restart,
+  counters set back, whichever the controller has. Each is sent only after a question that also
+  says when the settings were last saved, or that they never were. Needs a catalog rebuilt
+  with the current VExtractor (structure 5); with an older one everything else works as
+  before and a repair says a rebuild is due.
+
+### Changed
+- A save of the controller's settings also holds the settings that are hidden because of what
+  is fitted or switched on. The controller keeps a value for them all the same, and they are
+  shown again once that changes, after a reset for one. They are listed when comparing and
+  left unticked.
+
+### Fixed
+- A sensor you switched on yourself is no longer switched off when the controller reports it
+  as not fitted; it shows as unavailable until the sensor is there. That happened for one
+  after a reset, while the controller was set to its delivered state.
+- A sensor that was switched off as not fitted comes back once it is there: the ones that
+  would be on are asked again once after every start.
+
 ## [0.10.4] - 2026-11-15
 
 ### Changed

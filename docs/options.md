@@ -17,6 +17,10 @@ disable one you do not want, and it stays that way through tier changes, restart
 reinstalls. Everything you have not touched follows the tiers, also after removing and adding
 the integration again.
 
+A sensor the controller reports as not fitted is switched off after a few minutes, and switched
+on again after a restart once it is there. One you switched on yourself stays on and shows as
+unavailable meanwhile.
+
 **Statistics of switched-off entities.** Home Assistant keeps the long-term statistics of an
 entity a tier switch turned off, so that switching it on again continues its history, and lists
 each of them on *Developer tools → Statistics* until deleted. When there is something to delete,
@@ -41,6 +45,14 @@ entity* asks for the device, then the value (type to search), then shows everyth
 preselected: which state is "on", the device class (running, power, problem, ...) and the name.
 A reading becomes a binary sensor, a setting a switch that writes the chosen state. *Edit or
 remove* in the same menu changes them later.
+
+**Writable reading.** Some values the catalog lists as a status only are acted on by the
+controller when written; party and economy mode on older controllers are the usual case. *Make a
+reading writable* takes a reading with named values or a binary sensor and adds a select with
+the controller's own names, or a switch, next to it. The reading stays as it is. Such a write
+goes past the logic of the control panel: nothing ends the state by itself or switches another
+one off, and whether the controller acts on it at all is for you to try. Plain numbers are not
+offered, because a reading has no range that says what may be written.
 
 **Thermostat and water heater.** *Add thermostat* and *Add water heater* assemble a `climate` or
 `water_heater` entity from entities that already exist: a setpoint (a number), the operating
@@ -85,7 +97,9 @@ submit without uploading to apply it.
 
 To set up many at once, edit the file. It has one section per kind: an entry in `onoff:` names
 the value's entity id (`value`), the raw value that counts as on (`on_value`), and optionally a
-`device_class` and a `name`; an entry in `climate:` or `water_heater:` names its `target`,
+`device_class` and a `name`; an entry in `writable:` names the reading (`value`), and for a
+switch on a reading with two named states the `on_value`, without which it is a select; an entry
+in `climate:` or `water_heater:` names its `target`,
 `mode`, `current` and (thermostat) `heating` entities, and maps the mode select's raw values to
 Home Assistant modes under `modes:`, with `write:` saying which value a shared mode sets; a
 thermostat's `presets:` maps a preset (`eco`, `comfort`, `away`, `boost`, `home`, `sleep`,
@@ -108,8 +122,9 @@ that is replaced is kept as the previous one (`settings_previous:`), and never m
 **Compare and restore** reads the controller again and lists what differs, each line as *now →
 saved*; with a previous save in the file it first asks which of the two to compare with. Tick what to set back and submit; only those are written, each checked like a change to
 its entity, and what the controller refuses is reported. Settings are ticked to begin with.
-States of the moment (party mode, a one-off hot water run), dates, and values none of the
-controller's menus lists are saved and shown as well, but left for you to tick.
+States of the moment (party mode, a one-off hot water run), dates, values none of the
+controller's menus lists, and settings that have no entity because what they belong to is not
+fitted or switched on are saved and shown as well, but left for you to tick.
 
 Each value is an entry under the datapoint's own id with its `name`, its `value` and, where the
 catalog states one, the `catalog_default`; only the value is read back. That id is the same on
@@ -121,6 +136,16 @@ and software it was saved from, and the comparison says when that is another con
 Uploading a file reads nothing from the controller and writes nothing to it. The dialog says
 whether the saved values in it differ from the file that was there before, and asks whether to
 compare with the controller now.
+
+**Reset and restart** lists the controller's own one-shot commands, where its catalog has any:
+all settings back to the delivered state, the operating settings of one heating circuit, a
+restart, a counter set back. Which ones there are differs by controller, and the names are the
+catalog's. Choosing one sends nothing: the next step names the command, says when the
+controller's values were last saved, or that they never were, and sends only with the box
+ticked. A reset cannot be taken back; *Compare and restore* afterwards shows what it changed
+and writes back what you tick. The entry appears with a catalog of structure 5 or later, so
+rebuild an older one, and there is no action for it: a reset is not something to run from an
+automation.
 
 The actions `optov.save_settings`, `optov.compare_settings` and `optov.restore_settings` do the
 same from a script. The file is deleted with the integration entry; download it to keep it.

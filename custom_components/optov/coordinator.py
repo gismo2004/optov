@@ -38,6 +38,7 @@ from .const import (
     DEFAULT_LANGUAGE,
     DEFAULT_SYNC_CLOCK,
     DOMAIN,
+    MANUAL_OPTION,
     option,
 )
 from .conversions import (
@@ -50,7 +51,6 @@ from .conversions import (
     parse_level,
 )
 from .custom_entities import (
-    SECTION_ONOFF,
     SECTIONS,
     onoff_unique_id,
     settings_items,
@@ -277,6 +277,9 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Datapoints the user built a custom entity on. They are read even while their own
         # entity is disabled, since the custom entity shows the same value.
         self.custom_sources: set[str] = set()
+        # Readings the user made writable. A write to one publishes the read-back for it,
+        # which otherwise only settings get.
+        self.custom_writable: set[str] = set()
         # The custom entities per kind (custom_entities.SECTIONS), as the platforms take them.
         self.custom: dict[str, list[dict[str, Any]]] = {s: [] for s in SECTIONS}
         # False while the custom entities file exists but cannot be read; they are then kept.
@@ -289,6 +292,9 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._equipment_checked = False
         # Sensors whose health code said "not fitted", and for how many readings running.
         self._absent_seen: dict[str, int] = {}
+        # Not fitted, but switched on by hand and therefore left on; kept so that the question
+        # is not asked of the registry again on every cycle.
+        self._absent_by_hand: set[str] = set()
         self.device_info: DeviceInfo | None = None
         self.schedules: dict[str, dict[str, list[dict[str, Any]]]] = {}
         # When each programme was last read from the controller (ISO time), shown on its
@@ -592,10 +598,8 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def custom_unique_ids(self) -> set[str]:
         """The unique ids of every custom entity the file currently defines."""
         return {
-            onoff_unique_id(self.stable_id, e["source"])
-            if section == SECTION_ONOFF
-            else e["unique_id"]
-            for section, entities in self.custom.items()
+            e.get("unique_id") or onoff_unique_id(self.stable_id, e["source"])
+            for entities in self.custom.values()
             for e in entities
         }
 
@@ -899,6 +903,8 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._equipment_checked:
             return
         self._equipment_checked = True
+        if await self._async_recheck_not_fitted():
+            return
         known = self._probed_values
         targets = [
             t
@@ -931,6 +937,55 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             condition_cache={str(k): v for k, v in {**known, **changed}.items()}
         )
         self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
+
+    async def _async_recheck_not_fitted(self) -> bool:
+        """Ask the sensors retired as not fitted once more; True if any is there now.
+
+        Once after every start, like the equipment registers and for the same reason: a
+        retired entity is disabled and therefore no longer read, so nothing would ever notice
+        a sensor fitted since, or one that only read as missing while the controller was set
+        to its delivered state. Only sensors that would be switched on are asked, each read
+        twice before it counts, because bringing one back reloads the entry.
+        """
+        back: list[str] = []
+        for item in self.profile.sensors:
+            if (
+                item["id"] not in self._retired_item_ids
+                or not item.get("status_bit_length")
+                or not item.get("enabled_by_default")
+                or item["address"] in self._retired_addresses
+            ):
+                continue
+            try:
+                codes = [
+                    decode_value(
+                        await self._read_reg(
+                            item["address"],
+                            block_length(item),
+                            item.get("fc_read"),
+                            fresh=True,
+                        ),
+                        bit_start=item.get("status_bit_start", 0),
+                        bit_length=item["status_bit_length"],
+                    )
+                    for _ in range(2)
+                ]
+            except Exception as err:  # noqa: BLE001 - an unreadable sensor stays retired
+                _LOGGER.debug("Could not ask %s again: %s", item["name"], err)
+                continue
+            if _SENSOR_NOT_PRESENT not in codes:
+                back.append(item["id"])
+        if not back:
+            return False
+        _LOGGER.info(
+            "%d sensors the controller had reported as not fitted are there now; "
+            "rebuilding the entity set",
+            len(back),
+        )
+        self._retired_item_ids -= set(back)
+        await self.async_save_learned_now(retired_items=sorted(self._retired_item_ids))
+        self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
+        return True
 
     async def _async_generate_self_configuring_profile(
         self, dev: dict[str, Any], sys_id: int, sw_version: str
@@ -1823,17 +1878,26 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _read_reg() records. Those entities can never produce a value, so leaving them enabled
         only yields a permanently unavailable entity.
         """
-        # Entities whose health nibble has said the sensor is absent for long enough.
+        # Entities whose health nibble has said the sensor is absent for long enough. One that
+        # reads as fitted is no longer retired, whoever switched it back on.
+        returned = set()
         for item_id, code in sensor_status_raw.items():
             if code == _SENSOR_NOT_PRESENT:
                 self._absent_seen[item_id] = self._absent_seen.get(item_id, 0) + 1
             else:
                 self._absent_seen.pop(item_id, None)
+                self._absent_by_hand.discard(item_id)
+                if item_id in self._retired_item_ids:
+                    returned.add(item_id)
+        if returned:
+            self._retired_item_ids -= returned
+            self._persist_retired()
         absent_ids = {
             item_id
             for item_id, seen in self._absent_seen.items()
             if seen >= ABSENT_READINGS_BEFORE_RETIRING
             and item_id not in self._retired_item_ids
+            and item_id not in self._absent_by_hand
         }
         pending = self._unsupported_addresses - self._retired_addresses
         if not pending and not absent_ids:
@@ -1873,9 +1937,21 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._retired_item_ids.add(item_id)
             self._retired_addresses.add(address)
 
+        def _by_hand(domain: str, item_id: str) -> bool:
+            entity_id = registry.async_get_entity_id(
+                domain, DOMAIN, f"{self.stable_id}_{item_id}"
+            )
+            entry = registry.async_get(entity_id) if entity_id else None
+            return bool(entry and entry.options.get(DOMAIN, {}).get(MANUAL_OPTION))
+
         not_fitted = 0
         for item_id in absent_ids:
             domain = by_id.get(item_id)
+            if domain and _by_hand(domain, item_id):
+                # Switched on by hand: it stays on and shows as unavailable while the sensor
+                # is missing, which is what its owner asked to see.
+                self._absent_by_hand.add(item_id)
+                continue
             if domain:
                 not_fitted += _disable(domain, item_id)
             self._retired_item_ids.add(item_id)
@@ -2039,6 +2115,26 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self.async_request_refresh()
         return True
 
+    async def async_run_command(self, command_id: str) -> None:
+        """Send one of the controller's one-shot commands, exactly as the catalog states it.
+
+        Only what the profile lists can be sent: the bytes are the catalog's and never the
+        caller's, because on some controllers a restart and a reset to the delivered state
+        are one address and differ in a single byte.
+        """
+        command = next(
+            (c for c in self.profile.commands if c["id"] == command_id), None
+        )
+        if command is None:
+            raise ValueError(f"{command_id!r} is not a command of this controller")
+        async with self._write_lock:
+            await self.client.write_raw(
+                command["address"],
+                bytes.fromhex(command["data"]),
+                optolink.function_code(command["fc_write"]),
+            )
+        await self.async_request_refresh()
+
     async def async_write_item(self, item: dict[str, Any], value: int | bytes) -> bool:
         """Write one catalog datapoint, patching it into its block when it is not alone there.
 
@@ -2145,16 +2241,31 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     payload.hex(" "),
                     readback.hex(" "),
                 )
-            self._publish_block(address, block, item.get("fc_read"), readback)
+            self._publish_block(
+                address,
+                block,
+                item.get("fc_read"),
+                readback,
+                item if item["id"] in self.custom_writable else None,
+            )
         # Leave the datapoint overdue as well, so the next regular cycle confirms the value
         # from a fresh read rather than trusting the one taken right after the write.
         self._last_read.pop(item["id"], None)
         return True
 
     def _publish_block(
-        self, address: int, block: int, fc_read: str | None, raw: bytes
+        self,
+        address: int,
+        block: int,
+        fc_read: str | None,
+        raw: bytes,
+        reading: dict[str, Any] | None = None,
     ) -> None:
-        """Decode one freshly read block into every control that lives in it and notify."""
+        """Decode one freshly read block into every control that lives in it and notify.
+
+        `reading` is the written datapoint when it is a reading the user made writable: not a
+        control as the catalog has it, and decoded as the reading it is.
+        """
 
         def _same_block(item: dict[str, Any]) -> bool:
             return (
@@ -2169,6 +2280,12 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             for item, domain in datapoints(self.profile)
             if domain in decoders and _same_block(item)
         }
+        if reading is not None:
+            updated[reading["id"]] = (
+                self._decode_sensor(reading, raw, {}, {})
+                if "options" in reading
+                else self._decode_binary(reading, raw)
+            )
         if not updated:
             return
         if self._cycle_data is not None:

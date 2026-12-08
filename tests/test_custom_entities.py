@@ -7,11 +7,15 @@ from custom_entities import (
     check_device_class,
     default_on_value,
     find_item,
+    find_reading,
+    is_custom_unique_id,
     is_on,
     off_value,
     parse_file,
     render_file,
     two_state_items,
+    writable_entity,
+    writable_readings,
 )
 
 
@@ -93,14 +97,14 @@ def test_parse_file_keeps_valid_entries_and_names_the_rest():
 
 def test_an_unreadable_file_is_not_an_empty_one():
     assert parse_file(None) == (
-        {"onoff": [], "climate": [], "water_heater": []},
+        {"onoff": [], "writable": [], "climate": [], "water_heater": []},
         [],
         True,
     )
     sections, problems, readable = parse_file([{"value": "x", "on_value": 1}])
     assert (
         not readable
-        and sections == {"onoff": [], "climate": [], "water_heater": []}
+        and sections == {"onoff": [], "writable": [], "climate": [], "water_heater": []}
         and problems
     )
     _, problems, readable = parse_file({"onoff": "x"})
@@ -133,7 +137,7 @@ def test_rendered_file_reads_back_as_the_same_entries():
         }
     ]
     assert parse_file(yaml.safe_load(render_file("Empty", []))) == (
-        {"onoff": [], "climate": [], "water_heater": []},
+        {"onoff": [], "writable": [], "climate": [], "water_heater": []},
         [],
         True,
     )
@@ -257,3 +261,91 @@ def test_presets_are_checked_and_read_back():
     assert text.index("eco: switch.eco") < text.index("boost: select.party")
     again, problems, _ = parse_file(yaml.safe_load(text))
     assert problems == [] and again["climate"][0]["presets"] == climate["presets"]
+
+
+def test_readings_that_can_be_made_writable():
+    profile = _profile()
+    profile.binary_sensors = [{"id": "bit", "name": "Bit"}]
+    # Named values or an on/off bit; a plain number has nothing to offer, a select is
+    # writable already.
+    assert [(p, i["id"]) for p, i in writable_readings(profile)] == [
+        ("sensors", "relay"),
+        ("sensors", "mode"),
+        ("binary_sensors", "bit"),
+    ]
+    assert find_reading(profile, "mode")["id"] == "mode"
+    assert (
+        find_reading(profile, "party") is None and find_reading(profile, "temp") is None
+    )
+
+
+def test_what_a_writable_reading_becomes():
+    relay = {"id": "relay", "name": "Relay", "options": {0: "Aus", 1: "Ein"}}
+    select = writable_entity("node_port", relay, "sensor.relay", None, None)
+    switch = writable_entity("node_port", relay, "sensor.relay", 1, " Party ")
+    bit = writable_entity(
+        "node_port", {"id": "bit", "name": "Bit"}, "binary_sensor.bit", None, None
+    )
+    assert (select["platform"], select["name"]) == ("select", "Relay")
+    assert (switch["platform"], switch["name"]) == ("switch", "Party")
+    assert bit["platform"] == "switch"
+    # The kind is in the id: an entry changed from select to switch is another entity, and
+    # the first is removed rather than left behind in the wrong domain.
+    assert select["unique_id"] == "node_port_relay_writable_select"
+    assert switch["unique_id"] == "node_port_relay_writable_switch"
+    for entity in (select, switch, bit):
+        assert is_custom_unique_id("node_port", entity["unique_id"])
+
+
+def test_writable_entries_in_the_file():
+    raw = {
+        "writable": [
+            {"value": "sensor.level"},
+            {"value": "sensor.party", "on_value": 1, "name": "Party"},
+            {"value": "sensor.bad", "on_value": "1"},
+            {"value": "sensor.level", "on_value": 0},
+        ]
+    }
+    sections, problems, readable = parse_file(raw)
+    assert readable
+    assert [(e["value"], e["on_value"], e["name"]) for e in sections["writable"]] == [
+        ("sensor.level", None, None),
+        ("sensor.party", 1, "Party"),
+    ]
+    assert problems == [
+        "writable entry 3 (sensor.bad): 'on_value' must be a whole number",
+        "writable entry 4 (sensor.level): listed twice, the first one is used",
+    ]
+    # The same value may have an on/off entity as well: that one only shows it.
+    both = {"onoff": [{"value": "sensor.party", "on_value": 1}], **raw}
+    assert len(parse_file(both)[0]["onoff"]) == 1
+
+    text = render_file(
+        "Test (node_port)",
+        [],
+        writable=[
+            {
+                "value": "sensor.level",
+                "on_value": None,
+                "name": "Level",
+                "labels": {0: "low", 1: "mid", 2: "high"},
+            },
+            {
+                "value": "sensor.party",
+                "on_value": 1,
+                "name": "Party",
+                "on_label": "Ein",
+                "other": (0, "Aus"),
+            },
+            {"value": "binary_sensor.bit", "on_value": None, "name": "Bit"},
+        ],
+    )
+    assert "value: sensor.level  # 0 = low, 1 = mid, 2 = high" in text
+    assert "on_value: 1  # Ein (other: 0 = Aus)" in text
+    sections, problems, readable = parse_file(yaml.safe_load(text))
+    assert readable and problems == []
+    assert [(e["value"], e["on_value"]) for e in sections["writable"]] == [
+        ("sensor.level", None),
+        ("sensor.party", 1),
+        ("binary_sensor.bit", None),
+    ]

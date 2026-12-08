@@ -8,7 +8,7 @@ a real catalog. Nothing in it comes from a vendor's data.
 import sqlite3
 from contextlib import closing
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 SYSTEM_ID = 0x20AB
 DEVICE = 1
 
@@ -16,6 +16,8 @@ DEVICE = 1
 OUTSIDE, ROOM, MODE, PARTY, CIRCUIT2, ROOM2, SLOPE2, FLOW, MIXER, RUNTIME = range(
     10, 20
 )
+# One-shot commands: a reset and a restart on one address, a reset of circuit 2, a counter.
+RESET, RESTART, RESET2, STARTS_RESET = range(20, 24)
 # Rule inputs that belong to a sibling family: defined, but not linked to this controller.
 FOREIGN_CIRCUIT2, FOREIGN_FLOW_HEALTH, FOREIGN_MIXER = 90, 91, 92
 
@@ -45,6 +47,7 @@ CREATE TABLE datapoint_defs (
     quick_check INTEGER NOT NULL DEFAULT 0, role TEXT);
 CREATE TABLE device_datapoints (
     device_id INTEGER NOT NULL, datapoint_id INTEGER NOT NULL, tier TEXT, circuit TEXT,
+    command_data TEXT,
     PRIMARY KEY (device_id, datapoint_id)) WITHOUT ROWID;
 CREATE TABLE error_codes (
     device_id INTEGER NOT NULL, code TEXT NOT NULL, text_key TEXT NOT NULL,
@@ -70,7 +73,7 @@ CREATE TABLE strings (id INTEGER PRIMARY KEY, s TEXT NOT NULL);
 CREATE TABLE translations_p (
     text_key TEXT PRIMARY KEY, "de" INTEGER, "en" INTEGER) WITHOUT ROWID;
 CREATE VIEW datapoints AS
-    SELECT dd.device_id, d.*, dd.tier, dd.circuit
+    SELECT dd.device_id, d.*, dd.tier, dd.circuit, dd.command_data
     FROM device_datapoints dd JOIN datapoint_defs d ON d.id = dd.datapoint_id;
 """
 
@@ -98,6 +101,13 @@ _TEXTS = {
     "dp.mixer": ("Mischer vorhanden", "Mixer fitted"),
     "dp.mixer.foreign": ("Mischer (älteres Modell)", "Mixer fitted"),
     "dp.runtime": ("Mischerlaufzeit", "Mixer runtime"),
+    "dp.reset": (
+        "Alle Parameter auf Auslieferungszustand",
+        "All parameters as delivered",
+    ),
+    "dp.restart": ("Neustart", "Restart"),
+    "dp.reset2": ("Grundeinstellung Heizkreis 2", "Basic settings circuit 2"),
+    "dp.starts": ("Starts zurücksetzen", "Reset starts"),
     "mode.0": ("Aus", "Off"),
     "mode.1": ("Heizen", "Heating"),
     "mode.2": ("Automatik", "Automatic"),
@@ -108,6 +118,7 @@ _TEXTS = {
 def _datapoint(conn, dp_id, address, name, text, *, linked=True, **fields):
     """One definition; `linked` puts it on the controller, with its tier and circuit."""
     tier, circuit = fields.pop("tier", "Operation"), fields.pop("circuit", None)
+    command = fields.pop("command_data", None)
     row = {
         "id": dp_id,
         "address": address,
@@ -132,8 +143,8 @@ def _datapoint(conn, dp_id, address, name, text, *, linked=True, **fields):
     )
     if linked:
         conn.execute(
-            "INSERT INTO device_datapoints VALUES (?, ?, ?, ?)",
-            (DEVICE, dp_id, tier, circuit),
+            "INSERT INTO device_datapoints VALUES (?, ?, ?, ?, ?)",
+            (DEVICE, dp_id, tier, circuit, command),
         )
 
 
@@ -259,6 +270,36 @@ def build(path, schema_version=SCHEMA_VERSION) -> str:
             conn, MIXER, "0x7001", "TC_Mixer", "dp.mixer", byte_length=1, block_length=1
         )
         _datapoint(conn, RUNTIME, "0x7002", "TC_Runtime", "dp.runtime", **setting)
+        procedure = {
+            "entity_kind": 2,
+            "tier": "DefaultSettings",
+            "byte_length": 1,
+            "block_length": 1,
+            "fc_read": "Remote_Procedure_Call",
+            "fc_write": "Remote_Procedure_Call",
+        }
+        _datapoint(
+            conn,
+            RESET,
+            "0xA050",
+            "TC_Reset",
+            "dp.reset",
+            command_data="2E",
+            **procedure,
+        )
+        _datapoint(
+            conn, RESTART, "0xA050", "TC_Restart", "dp.restart", command_data="15",
+            **procedure,
+        )  # fmt: skip
+        _datapoint(
+            conn, RESET2, "0xA051", "TC_Reset2", "dp.reset2", command_data="0F",
+            **procedure,
+        )  # fmt: skip
+        _datapoint(
+            conn, STARTS_RESET, "0x0880", "TC_StartsReset", "dp.starts",
+            entity_kind=2, tier="DefaultSettings", byte_length=4, block_length=4,
+            fc_write="Virtual_WRITE", command_data="00000000",
+        )  # fmt: skip
         _datapoint(
             conn, FOREIGN_CIRCUIT2, "0x7100", "TX_Circuit2", "dp.circuit2", linked=False
         )
@@ -290,5 +331,6 @@ def build(path, schema_version=SCHEMA_VERSION) -> str:
         _rule(conn, 2, SLOPE2, FOREIGN_CIRCUIT2, "eq", 0)
         _rule(conn, 3, FLOW, FOREIGN_FLOW_HEALTH, "eq", 6)
         _rule(conn, 4, RUNTIME, FOREIGN_MIXER, "eq", 0)
+        _rule(conn, 5, RESET2, CIRCUIT2, "eq", 0)
         conn.commit()
     return str(path)

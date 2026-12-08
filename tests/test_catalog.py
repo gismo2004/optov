@@ -1,5 +1,8 @@
 """The catalog queries against a small catalog built by hand (sample_catalog.py)."""
 
+import sqlite3
+from contextlib import closing
+
 import catalog_db
 import pytest
 import sample_catalog as sample
@@ -97,7 +100,7 @@ def test_a_rule_hides_its_target_through_an_own_and_a_matched_input(db):
     absent = catalog_db.evaluate_rules(DEVICE, {sample.CIRCUIT2: 0}, db, "de")
     fitted = catalog_db.evaluate_rules(DEVICE, {sample.CIRCUIT2: 1}, db, "de")
 
-    assert absent == ({sample.ROOM2, sample.SLOPE2}, set())
+    assert absent == ({sample.ROOM2, sample.SLOPE2, sample.RESET2}, set())
     assert fitted == (set(), set())
 
 
@@ -112,7 +115,7 @@ def test_the_same_controller_answers_the_same_in_either_language(db):
     english = catalog_db.evaluate_rules(DEVICE, values, db, "en")
 
     # English resolves one input more, and the probe has read it for that language.
-    assert german[0] == {sample.ROOM2, sample.SLOPE2}
+    assert german[0] == {sample.ROOM2, sample.SLOPE2, sample.RESET2}
     assert english[0] == german[0] | {sample.RUNTIME}
 
 
@@ -141,6 +144,75 @@ def test_what_the_rules_hide_is_not_in_the_entity_set(db):
 
     assert len(with_circuit - without) == 2
     assert not without - with_circuit
+
+
+def test_a_setting_the_rules_hide_is_kept_for_a_save_of_the_settings(db):
+    fitted = _profile(db)
+    absent = _profile(db, probed={sample.CIRCUIT2: 0, sample.MIXER: 1})
+
+    def not_shown(profile):
+        return {i["id"] for items in profile["not_shown"].values() for i in items}
+
+    # With everything fitted nothing is hidden. Without the circuit its settings are no
+    # entities, and are still there to be read and written; a hidden reading is not kept.
+    assert not_shown(fitted) == set()
+    assert not_shown(absent) == {
+        item["id"]
+        for platform in ("numbers", "selects", "switches", "dates")
+        for item in fitted[platform]
+    } - _ids(absent)
+    assert not_shown(absent)
+
+
+def _commands(db, probed=None, reachable=frozenset(P300 | {"Remote_Procedure_Call"})):
+    values = {sample.CIRCUIT2: 1, sample.MIXER: 1} if probed is None else probed
+    profile = catalog_db.generate_profile(
+        DEVICE, db, "en", values, reachable_fc=set(reachable)
+    )
+    return {
+        c["name"]: (c["address"], c["fc_write"], c["data"]) for c in profile["commands"]
+    }
+
+
+def test_commands_come_with_the_bytes_the_catalog_gives_them(db):
+    # Reset and restart share an address and differ in the byte alone.
+    assert _commands(db) == {
+        "All parameters as delivered": ("0xA050", "Remote_Procedure_Call", "2E"),
+        "Restart": ("0xA050", "Remote_Procedure_Call", "15"),
+        "Basic settings circuit 2": ("0xA051", "Remote_Procedure_Call", "0F"),
+        "Reset starts": ("0x0880", "Virtual_WRITE", "00000000"),
+    }
+
+
+def test_a_command_is_no_entity(db):
+    profile = _profile(db)
+
+    assert not {c["id"] for c in profile["commands"]} & _ids(profile)
+    assert not {c["id"] for c in profile["commands"]} & {
+        i["id"] for items in profile["not_shown"].values() for i in items
+    }
+
+
+def test_a_command_the_rules_hide_or_the_link_cannot_send_is_not_offered(db):
+    without_circuit = _commands(db, probed={sample.CIRCUIT2: 0, sample.MIXER: 1})
+    no_procedures = _commands(db, reachable=P300)
+
+    assert "Basic settings circuit 2" not in without_circuit
+    assert len(without_circuit) == 3
+    assert set(no_procedures) == {"Reset starts"}
+
+
+def test_a_catalog_built_before_commands_offers_none(tmp_path):
+    older = sample.build(tmp_path / "older.db", 4)
+    with closing(sqlite3.connect(older)) as conn:
+        conn.executescript(
+            "DROP VIEW datapoints; CREATE VIEW datapoints AS "
+            "SELECT dd.device_id, d.*, dd.tier, dd.circuit "
+            "FROM device_datapoints dd JOIN datapoint_defs d ON d.id = dd.datapoint_id;"
+        )
+
+    assert _commands(older) == {}
+    assert _ids(_profile(older)) == _ids(_profile(sample.build(tmp_path / "now.db")))
 
 
 def test_names_units_and_options_come_in_the_language_asked_for(db):

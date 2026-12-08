@@ -142,6 +142,7 @@ def _coordinator(module, controller):
         _unsupported_addresses=set(),
         _skipped_this_session=set(),
         _absent_seen={},
+        _absent_by_hand=set(),
         _probe_targets=[],
         _probed_values={},
         _equipment_checked=True,
@@ -165,6 +166,7 @@ def _coordinator(module, controller):
         update_interval=None,
         sensor_status={},
         sensor_status_raw={},
+        custom_writable=set(),
         # Today already started, so the poll does not open a new day of write counts.
         writes_today={},
         _writes_day=datetime.now(UTC).date().isoformat(),
@@ -206,6 +208,36 @@ def test_two_writes_to_one_byte_both_land(coordinator_module):
     assert (
         asyncio.run(scenario()) == 0x21
     )  # mode 2 in the top four bits, flag in the lowest
+
+
+def test_a_reading_made_writable_shows_what_the_controller_holds_after_the_write(
+    coordinator_module,
+):
+    # The catalog has these as readings, so a write publishes nothing for them by itself; the
+    # entity would show the old state until the next poll, like a write that never happened.
+    status = {
+        "id": "status",
+        "name": "status",
+        "address": 0x3303,
+        "bytes": 1,
+        "options": {0: "Aus", 1: "Ein"},
+    }
+    bit = {"id": "bit", "name": "bit", "address": 0x3304, "bytes": 1}
+
+    async def scenario():
+        controller = FakeController()
+        controller.memory.update({0x3303: bytes([0]), 0x3304: bytes([0])})
+        c = _coordinator(coordinator_module, controller)
+        c.profile.sensors.append(status)
+        c.profile.binary_sensors.append(bit)
+        c.custom_writable = {"status", "bit"}
+        await c.async_write_item(status, 1)
+        await c.async_write_item(bit, 1)
+        return controller.memory, c.data
+
+    memory, data = asyncio.run(scenario())
+    assert memory[0x3303] == bytes([1]) and memory[0x3304] == bytes([1])
+    assert data["status"] == "Ein" and data["bit"] is True
 
 
 PROGRAMME = {
@@ -275,6 +307,156 @@ def test_programme_read_in_the_background_keeps_an_edit(coordinator_module):
     assert [(w["start"], w["end"], w["mode"]) for w in windows] == [
         ("06:00", "22:00", 2)
     ]
+
+
+def test_a_command_sends_the_catalogs_bytes_and_nothing_else_can_be_sent(
+    coordinator_module,
+):
+    sent = []
+
+    class Controller(FakeController):
+        async def write_raw(self, address, data, fc=None):
+            sent.append((address, bytes(data), fc))
+
+    async def scenario():
+        c = _coordinator(coordinator_module, Controller())
+        c.profile.commands = [
+            {"id": "reset", "address": 0xA050, "data": "2E", "fc_write": "Remote_Procedure_Call"},
+            {"id": "clear", "address": 0xA009, "data": "", "fc_write": "Remote_Procedure_Call"},
+            {"id": "starts", "address": 0x0880, "data": "00000000", "fc_write": "Virtual_WRITE"},
+        ]  # fmt: skip
+
+        async def no_refresh():
+            pass
+
+        c.async_request_refresh = no_refresh
+        for command in ("reset", "clear", "starts"):
+            await c.async_run_command(command)
+        with pytest.raises(ValueError):
+            await c.async_run_command("restart")
+
+    asyncio.run(scenario())
+    assert sent == [
+        (0xA050, b"\x2e", 0x07),
+        (0xA009, b"", 0x07),
+        (0x0880, bytes(4), 0x02),
+    ]
+
+
+class _Registry:
+    """The entity registry as far as retiring a sensor uses it."""
+
+    def __init__(self, by_hand=()):
+        self.entries = {
+            f"sensor.{name}": types.SimpleNamespace(
+                disabled=False,
+                options={"optov": {"manual": True}} if name in by_hand else {},
+            )
+            for name in ("tank", "collector")
+        }
+        self.disabled = []
+
+    def async_get_entity_id(self, domain, platform, unique_id):
+        return f"{domain}.{unique_id.removeprefix('ctl_')}"
+
+    def async_get(self, entity_id):
+        return self.entries.get(entity_id)
+
+    def async_update_entity(self, entity_id, **changes):
+        self.entries[entity_id].disabled = True
+        self.disabled.append(entity_id)
+
+
+def _retiring_with(module, registry, monkeypatch):
+    c = _coordinator(module, FakeController())
+    c.profile.sensors = [
+        {"id": name, "name": name, "address": 0x0100 + i, "bytes": 2}
+        for i, name in enumerate(("tank", "collector"))
+    ]
+    c.__dict__.update(hass=None, _retired_item_ids=set(), _retired_addresses=set())
+    monkeypatch.setattr(module.OptolinkCoordinator, "stable_id", "ctl")
+    monkeypatch.setattr(
+        module,
+        "er",
+        types.SimpleNamespace(
+            async_get=lambda hass: registry,
+            RegistryEntryDisabler=types.SimpleNamespace(INTEGRATION="integration"),
+        ),
+    )
+    return c, lambda status: module.OptolinkCoordinator._disable_unsupported_entities(
+        c, status
+    )
+
+
+NOT_FITTED, FITTED = 6, 0
+
+
+def test_a_sensor_switched_on_by_hand_stays_on_when_it_reads_as_not_fitted(
+    coordinator_module, monkeypatch
+):
+    registry = _Registry(by_hand={"collector"})
+    c, cycle = _retiring_with(coordinator_module, registry, monkeypatch)
+
+    for _ in range(coordinator_module.ABSENT_READINGS_BEFORE_RETIRING + 2):
+        cycle({"tank": NOT_FITTED, "collector": NOT_FITTED})
+
+    # The one nobody chose is retired; the one chosen by hand is left to its owner.
+    assert registry.disabled == ["sensor.tank"]
+    assert c._retired_item_ids == {"tank"}
+
+
+def test_a_retired_sensor_that_reads_as_fitted_again_is_no_longer_retired(
+    coordinator_module, monkeypatch
+):
+    registry = _Registry()
+    c, cycle = _retiring_with(coordinator_module, registry, monkeypatch)
+    c._retired_item_ids = {"tank", "collector"}
+
+    cycle({"collector": FITTED})
+
+    assert c._retired_item_ids == {"tank"}
+    assert c._learned["retired_items"] == ["tank"]
+
+
+def test_sensors_retired_as_not_fitted_are_asked_again_after_a_start(
+    coordinator_module,
+):
+    reloads = []
+
+    class Controller(FakeController):
+        async def read_raw(self, address, length, fc=None):
+            # The status is the second byte: the first sensor is there, the other is not.
+            return bytes([0x10, 0x00 if address == 0x0100 else 0x06])
+
+    async def scenario():
+        c = _coordinator(coordinator_module, Controller())
+        c.profile.sensors = [
+            {"id": name, "name": name, "address": 0x0100 + i, "bytes": 2,
+             "status_bit_start": 8, "status_bit_length": 8, "enabled_by_default": on}
+            for i, (name, on) in enumerate(
+                (("tank", True), ("collector", True), ("spare", False))
+            )
+        ]  # fmt: skip
+        c.__dict__.update(
+            _retired_item_ids={"tank", "collector", "spare"},
+            _retired_addresses=set(),
+            config_entry=types.SimpleNamespace(entry_id="entry"),
+            hass=types.SimpleNamespace(
+                config_entries=types.SimpleNamespace(
+                    async_schedule_reload=reloads.append
+                )
+            ),
+        )
+
+        async def saved(**values):
+            c._learned.update(values)
+
+        c.async_save_learned_now = saved
+        return c, await c._async_recheck_not_fitted()
+
+    c, changed = asyncio.run(scenario())
+    assert changed and reloads == ["entry"]
+    assert c._learned["retired_items"] == ["collector", "spare"]
 
 
 def test_raw_write_waits_for_a_setting_write(coordinator_module):

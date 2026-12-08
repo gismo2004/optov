@@ -90,6 +90,7 @@
         "description": "Entitäten, die du aus den Werten dieser Steuerung baust. Derzeit {count}, gespeichert in `{path}`.",
         "menu_options": {
           "custom_onoff_add": "An/Aus-Entität hinzufügen",
+          "custom_writable_add": "Lesewert schreibbar machen",
           "custom_climate_add": "Thermostat hinzufügen",
           "custom_water_heater_add": "Warmwasserbereiter hinzufügen",
           "custom_edit": "Bearbeiten oder entfernen",
@@ -119,6 +120,28 @@
           "name": "Name"
         }
       },
+      "custom_writable_add": {
+        "title": "Lesewert schreibbar machen",
+        "description": "Für einen Lesewert, den der Katalog nur als Status führt, auf den deine Steuerung beim Schreiben aber reagiert: einen mit benannten Werten wie Aus/Ein oder einen An/Aus-Lesewert (Binärsensor). Du bekommst eine Auswahl oder einen Schalter neben dem Lesewert; der Lesewert bleibt, wie er ist.\n\nGeschrieben wird an der Logik des Bedienteils vorbei: nichts beendet so einen Zustand von selbst oder schaltet einen anderen aus. Ob die Steuerung darauf reagiert, musst du ausprobieren.\n\nWähle zuerst das Gerät.",
+        "data": {
+          "device": "Gerät"
+        }
+      },
+      "custom_writable_value": {
+        "title": "Lesewert schreibbar machen",
+        "description": "Wähle den Lesewert; tippen zum Suchen. Deaktivierte Werte stehen nicht in der Liste: Aktiviere einen zuerst, wenn du ihn brauchst.",
+        "data": {
+          "entity": "Lesewert"
+        }
+      },
+      "custom_writable_details": {
+        "title": "Lesewert schreibbar machen",
+        "description": "{source}",
+        "data": {
+          "kind": "Wird zu",
+          "name": "Name"
+        }
+      },
       "custom_edit": {
         "title": "Bearbeiten oder entfernen",
         "data": {
@@ -131,6 +154,15 @@
         "data": {
           "on_value": "„An“ bedeutet",
           "device_class": "Geräteklasse (device class)",
+          "name": "Name",
+          "remove": "Diese Entität entfernen"
+        }
+      },
+      "custom_edit_writable": {
+        "title": "Schreibbaren Lesewert bearbeiten",
+        "description": "{source}",
+        "data": {
+          "kind": "Wird zu",
           "name": "Name",
           "remove": "Diese Entität entfernen"
         }
@@ -208,7 +240,22 @@
         "menu_options": {
           "controller_save": "Werte der Regelung speichern",
           "controller_restore": "Vergleichen und zurückschreiben",
-          "custom_backup": "Datei herunterladen oder hochladen"
+          "custom_backup": "Datei herunterladen oder hochladen",
+          "controller_command": "Zurücksetzen und Neustart"
+        }
+      },
+      "controller_command": {
+        "title": "Zurücksetzen und Neustart",
+        "description": "Die einmaligen Befehle der Regelung selbst. Mit der Auswahl wird noch nichts gesendet: der nächste Schritt fragt erst nach.",
+        "data": {
+          "command": "Befehl"
+        }
+      },
+      "controller_command_confirm": {
+        "title": "Diesen Befehl senden?",
+        "description": "**{command}**\n\nDie Regelung führt ihn sofort aus, und von hier aus lässt er sich nicht zurücknehmen. Ein Reset ersetzt, was an der Regelung eingestellt war, durch die Werte des Auslieferungszustands; *Vergleichen und zurückschreiben* schreibt zurück, was vorher gespeichert wurde.\n\n{note}",
+        "data": {
+          "confirm": "Ja, diesen Befehl an die Regelung senden"
         }
       },
       "controller_save": {
@@ -257,6 +304,7 @@
       "custom_applied_notes": "Übernommen: {count} eigene Entitäten. Die Integration lädt neu.\n\nNicht verwendet:\n\n{skipped}\n\n{saved}",
       "custom_unchanged": "Die Datei ist übernommen. Die {count} eigenen Entitäten darin sind die bereits eingerichteten, daher lädt die Integration nicht neu.\n\n{saved}",
       "custom_onoff_none": "Es gibt keinen aktivierten Wert mit zwei benannten Zuständen mehr, der noch keine An/Aus-Entität hat.",
+      "custom_writable_none": "Es gibt keinen aktivierten Lesewert mit benannten Werten und keinen aktivierten Binärsensor mehr, der nicht schon schreibbar ist.",
       "custom_not_loaded": "Die Steuerung ist gerade nicht eingerichtet. Versuche es erneut, sobald sie läuft.",
       "custom_empty": "Es gibt noch keine eigenen Entitäten.",
       "custom_rejected": "Nicht gespeichert: {reason}",
@@ -266,12 +314,15 @@
       "controller_restored": "{written} Werte wurden zurückgeschrieben.",
       "controller_restored_notes": "{written} Werte wurden zurückgeschrieben.\n\nNicht geschrieben:\n\n{refused}",
       "controller_unreadable": "Die Regelung konnte nicht gelesen werden: {error}",
-      "controller_later": "Die Datei ist übernommen. An der Regelung wurde nichts geändert."
+      "controller_later": "Die Datei ist übernommen. An der Regelung wurde nichts geändert.",
+      "controller_command_sent": "Die Regelung hat den Befehl angenommen: {command}.\n\nNach einem Reset zeigt *Einstellungen der Regelung → Vergleichen und zurückschreiben*, was sich geändert hat, und schreibt es zurück.",
+      "controller_command_failed": "Der Befehl wurde nicht ausgeführt ({command}): {error}"
     },
     "error": {
       "custom_invalid": "Das ist keine Datei für eigene Entitäten: Sie muss YAML mit Abschnitten wie onoff: sein.",
       "custom_mode_foreign": "Wähle eine Auswahl dieser Steuerung: Über ihre Werte werden die Betriebsarten zugeordnet.",
-      "custom_modes_empty": "Ordne mindestens eine Betriebsart zu."
+      "custom_modes_empty": "Ordne mindestens eine Betriebsart zu.",
+      "command_not_confirmed": "Es wurde nichts gesendet. Zum Senden das Kästchen anhaken, sonst den Dialog schließen."
     }
   },
   "entity": {
@@ -498,15 +549,20 @@
     "identify_failed": "Die Regelung konnte nicht nach ihrer Kennung gefragt werden. Port und Verkabelung prüfen, oder weitergehen und einen Katalog für alle Regelungen erzeugen.",
     "identify_foreign": "### System-ID {system_id}\nDiese Regelung spricht ein Protokoll, das OptoV nicht bedient; ein Katalog dafür hilft nicht. Siehe docs/protocols.md.",
     "custom_kind_onoff": "An/Aus",
+    "custom_kind_writable": "schreibbarer Lesewert",
     "custom_kind_climate": "Thermostat",
     "custom_kind_water_heater": "Warmwasserbereiter",
+    "writable_as_select": "Auswahl mit den Namen der Steuerung",
+    "writable_as_switch": "Schalter, ein = {state}",
     "saved_from_other": "Die Datei wurde von einer anderen Regelung gespeichert ({controller}).",
     "save_first": "Für diese Regelung wurde noch nichts gespeichert.",
     "save_replaces": "**Das ersetzt den Stand vom {saved}, der sich in {count} Werten von der Regelung unterscheidet.** Dieser Stand bleibt als vorheriger erhalten. Wurde die Regelung zurückgesetzt oder verändert und sollen die alten Werte zurück, nicht speichern, sondern Vergleichen und zurückschreiben verwenden.",
     "save_same": "Die Regelung enthält noch, was am {saved} gespeichert wurde; es ändert sich nur das Datum.",
     "upload_saved": "Sie enthält die Werte der Regelung, gespeichert am {saved} ({count} Werte).",
     "upload_differs": "**Abweichungen von der Datei, die vorher hier lag: {count}.**",
-    "upload_same": "Sie sind dieselben wie in der Datei, die vorher hier lag."
+    "upload_same": "Sie sind dieselben wie in der Datei, die vorher hier lag.",
+    "command_saved": "Die Werte der Regelung wurden zuletzt am {saved} gespeichert. Was seitdem geändert wurde, ist in diesem Stand nicht enthalten.",
+    "command_not_saved": "**Für diese Regelung wurde noch nichts gespeichert.** Nach einem Reset gibt es nichts, woraus sich die Einstellungen zurückschreiben ließen. Diesen Dialog schließen und zuerst *Werte der Regelung speichern* verwenden."
   },
   "issues": {
     "catalog_behind": {

@@ -47,6 +47,7 @@ from .const import (
     DEFAULT_PORT,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    MANUAL_OPTION,
     PLATFORMS,
     option,
 )
@@ -59,6 +60,7 @@ from .coordinator import (
 from .custom_entities import (
     CUSTOM_DEVICE,
     SECTION_ONOFF,
+    SECTION_WRITABLE,
     is_custom_unique_id,
 )
 from .optolink import OptolinkClient, OptolinkDeviceError, UnsupportedProtocol
@@ -70,8 +72,6 @@ CARD_FILENAME = "optov-cards.js"
 CARD_URL = f"/{DOMAIN}/{CARD_FILENAME}"
 REGISTRY_LISTENER_KEY = f"{DOMAIN}_registry_listener"
 OWN_ENABLES_KEY = f"{DOMAIN}_own_enables"
-# Set in an entity's registry options once its enabled state has been changed by hand.
-MANUAL_OPTION = "manual"
 
 # Entities this integration creates that are not catalog datapoints.
 GATEWAY_SENSORS = (
@@ -215,7 +215,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: OptolinkConfigEntry) -> 
         hass, coordinator, entry.entry_id
     )
     coordinator.custom = custom
-    coordinator.custom_sources = {e["source"] for e in custom[SECTION_ONOFF]}
+    coordinator.custom_writable = {e["source"] for e in custom[SECTION_WRITABLE]}
+    coordinator.custom_sources = coordinator.custom_writable | {
+        e["source"] for e in custom[SECTION_ONOFF]
+    }
     file_name = custom_file.custom_file_name(coordinator.stable_id)
     if entry.data.get(CONF_CUSTOM_FILE) != file_name:
         hass.config_entries.async_update_entry(

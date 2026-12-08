@@ -55,6 +55,16 @@ def test_everything_writable_is_saved():
     assert found["party"] == ("switches", PARTY)
 
 
+def test_a_setting_the_display_rules_hide_is_saved_and_left_unticked():
+    profile = _profile(numbers=[ROOM])
+    profile.not_shown = {"numbers": [{"id": "room2"}], "selects": []}
+
+    found = rules.settings_items(profile)
+
+    assert list(found) == ["room", "room2"]
+    assert not rules.restored_by_default(*found["room2"])
+
+
 def test_only_settings_are_ticked_for_setting_back():
     def ticked(platform, item):
         return rules.restored_by_default(platform, item)
@@ -111,7 +121,7 @@ def test_the_settings_do_not_disturb_the_custom_entities():
     sections, problems, readable = rules.parse_file(yaml.safe_load(text))
 
     assert (problems, readable) == ([], True)
-    assert sections == {"onoff": [], "climate": [], "water_heater": []}
+    assert sections == {"onoff": [], "writable": [], "climate": [], "water_heater": []}
 
 
 def test_a_file_without_the_section_has_no_saved_settings():

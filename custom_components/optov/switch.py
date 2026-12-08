@@ -14,8 +14,18 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .coordinator import OptolinkConfigEntry
-from .custom_entities import KEY_DEVICE_CLASS, SECTION_ONOFF, off_value
-from .entity import OptolinkEntity, OptolinkOnOffEntity, add_with_stable_ids
+from .custom_entities import (
+    KEY_DEVICE_CLASS,
+    SECTION_ONOFF,
+    SECTION_WRITABLE,
+    off_value,
+)
+from .entity import (
+    OptolinkEntity,
+    OptolinkOnOffEntity,
+    add_with_stable_ids,
+    place_as_custom,
+)
 
 # Writes go one at a time: the controller sits on a serial line and the client queues
 # telegrams anyway, so more than one in flight would only wait on the other.
@@ -40,6 +50,14 @@ async def async_setup_entry(
         for entity in coordinator.custom[SECTION_ONOFF]
         if entity["platform"] == "selects"
     ]
+    # Readings the user made writable: named values with an on value, or an on/off bit.
+    onoff += [
+        OptolinkOnOffSwitch(coordinator, entity)
+        if "options" in entity["item"]
+        else OptolinkWritableSwitch(coordinator, entity)
+        for entity in coordinator.custom[SECTION_WRITABLE]
+        if entity["platform"] == "switch"
+    ]
     add_with_stable_ids(hass, async_add_entities, "switch", onoff)
 
 
@@ -61,8 +79,17 @@ class OptolinkSwitch(OptolinkEntity, SwitchEntity):
         await self.coordinator.async_write_item(self._def, 0)
 
 
+class OptolinkWritableSwitch(OptolinkSwitch):
+    """An on/off reading the user made writable (custom_entities.py): written as 1 and 0."""
+
+    def __init__(self, coordinator, entity) -> None:
+        super().__init__(coordinator, entity["item"])
+        place_as_custom(self, coordinator, entity)
+
+
 class OptolinkOnOffSwitch(OptolinkOnOffEntity, SwitchEntity):
-    """On/off control of a two-state setting; writes the raw value the user chose as "on"."""
+    """On/off control of a two-state setting, or of a reading the user made writable; writes
+    the raw value the user chose as "on"."""
 
     def __init__(self, coordinator, entity) -> None:
         super().__init__(coordinator, entity)

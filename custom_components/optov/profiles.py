@@ -103,14 +103,32 @@ class DeviceProfile:
         self.switches: list[dict[str, Any]] = []
         self.dates: list[dict[str, Any]] = []
         for platform in self.PLATFORMS:
-            items = getattr(self, platform)
-            for raw in data.get(platform, []):
-                item = dict(raw)
-                item["address"] = parse_address(item["address"])
-                item["entity_category"] = map_category(item.get("entity_category"))
-                if isinstance(item.get("options"), dict):
-                    item["options"] = {int(k): v for k, v in item["options"].items()}
-                items.append(item)
+            getattr(self, platform).extend(_items(data.get(platform, [])))
+        # One-shot commands (reset, restart), each with the bytes it sends: no entities, run
+        # from the options after a question (catalog_db._commands).
+        self.commands: list[dict[str, Any]] = [
+            {**raw, "address": parse_address(raw["address"])}
+            for raw in data.get("commands") or []
+        ]
+        # Settings the display rules hide, by platform: no entities, but part of a save of
+        # the controller's settings (catalog_db._settings_not_shown).
+        self.not_shown: dict[str, list[dict[str, Any]]] = {
+            platform: _items(raws)
+            for platform, raws in (data.get("not_shown") or {}).items()
+        }
+
+
+def _items(raws: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Catalog entries as the platforms take them."""
+    items = []
+    for raw in raws:
+        item = dict(raw)
+        item["address"] = parse_address(item["address"])
+        item["entity_category"] = map_category(item.get("entity_category"))
+        if isinstance(item.get("options"), dict):
+            item["options"] = {int(k): v for k, v in item["options"].items()}
+        items.append(item)
+    return items
 
 
 def datapoints(profile: Any) -> Iterator[tuple[dict[str, Any], str]]:

@@ -14,7 +14,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable
 from contextlib import closing, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 try:
@@ -67,7 +67,8 @@ CATALOG_FILENAME = "catalog.db"
 #      comparison operators
 #   4  corrected enum keys (older catalogs show the wrong text on a few datapoints), defaults,
 #      value types, role names, quick-check and gateway flags, merged-read rule per controller
-CATALOG_SCHEMA_VERSION = 4
+#   5  command_data: the controller's one-shot commands (reset, restart) and what each sends
+CATALOG_SCHEMA_VERSION = 5
 
 # The oldest structure this code still reads. A catalog between the two works, minus what was
 # added since, and raises a repair saying so; one below this fails setup, because a query would
@@ -2162,15 +2163,82 @@ def generate_profile(
             "circuits": inputs.circuits,
             "clock_dst": inputs.clock_dst,
         }
-        for dp in inputs.datapoints:
-            _place_datapoint(dp, inputs, profile)
-        _drop_unlisted_repeats(profile)
-        _dedupe_ids(profile)
-        _disambiguate_names(profile)
+        _place_all(inputs, profile)
+        profile["commands"] = _commands(inputs)
+        profile["not_shown"] = _settings_not_shown(inputs, profile)
         profile["circuits"] = _active_circuits(profile, inputs)
         profile["schedules"] = _schedules(conn, culture, inputs, profile["circuits"])
         profile["holidays"] = _holidays(profile)
         return profile
+
+
+def _place_all(inputs: _ProfileInputs, profile: dict[str, Any]) -> None:
+    for dp in inputs.datapoints:
+        _place_datapoint(dp, inputs, profile)
+    _drop_unlisted_repeats(profile)
+    _dedupe_ids(profile)
+    _disambiguate_names(profile)
+
+
+def _commands(inputs: _ProfileInputs) -> list[dict[str, Any]]:
+    """The controller's one-shot commands: resets to the delivered state, a restart, counters
+    set back.
+
+    A command is a datapoint the catalog gives fixed bytes to send. It is no value and becomes
+    no entity; it is offered where it can be asked about first. The display rules and the
+    link's telegrams apply as they do to a setting.
+    """
+    commands = []
+    for dp in inputs.datapoints:
+        data = dp.get("command_data")
+        if data is None or not _reachable(
+            dp.get("fc_write") or "undefined", inputs, known_only=True
+        ):
+            continue
+        et_id = dp["id"]
+        g_ids = inputs.group_ids_by_et.get(et_id, [])
+        circuit = _circuit_of(dp, inputs)
+        if (
+            et_id in inputs.hidden_event_type_ids
+            or (circuit and circuit in inputs.hidden_circuits)
+            or (g_ids and all(gid in inputs.hidden_group_ids for gid in g_ids))
+        ):
+            continue
+        commands.append(
+            {
+                "id": _slug(dp["name"]),
+                "name": dp.get("pretty_name") or dp["name"],
+                "address": dp["address"],
+                "fc_write": dp["fc_write"],
+                "data": data,
+            }
+        )
+    return sorted(commands, key=lambda c: (c["name"], c["id"]))
+
+
+def _settings_not_shown(
+    inputs: _ProfileInputs, profile: dict[str, Any]
+) -> dict[str, list[dict[str, Any]]]:
+    """The settings the display rules hide, placed as they would be without the rules.
+
+    They become no entities. A save of the controller's settings holds them all the same: a
+    rule hides by what is fitted and switched on now, the controller keeps the value either
+    way, and a setting that is hidden today is shown again once the one it hangs on changes
+    -- after a reset, or on a replaced board.
+    """
+    unhidden = replace(
+        inputs,
+        hidden_circuits=set(),
+        hidden_event_type_ids=set(),
+        hidden_group_ids=set(),
+    )
+    everything: dict[str, Any] = {platform: [] for platform in _ENTITY_PLATFORMS}
+    _place_all(unhidden, everything)
+    shown = {e["id"] for e in _entries(profile)}
+    return {
+        platform: [e for e in everything[platform] if e["id"] not in shown]
+        for platform in ("numbers", "selects", "switches", "dates")
+    }
 
 
 def _holidays(profile: dict[str, Any]) -> dict[str, dict[str, str]]:

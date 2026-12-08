@@ -62,3 +62,7 @@ def option(entry: ConfigEntry, key: str, default: Any) -> Any:
 # Where the version of the dashboard cards being served is kept: the stamp in their URL. The
 # sensors the cards read publish it, so a card still running an older copy can tell.
 CARD_VERSION_KEY = f"{DOMAIN}_card_version"
+
+# Set in an entity's registry options once its enabled state has been changed by hand. Such
+# an entity is the user's to switch: nothing here enables or disables it again.
+MANUAL_OPTION = "manual"

@@ -9,6 +9,13 @@ speed), and a few use raw values other than 0 and 1. So the integration does not
 the user adds an on/off entity for the ones they want and says which state is "on". A reading
 gets a binary sensor, a setting a switch.
 
+A reading can also be made writable, if its values are named or it is a single on/off bit. The
+catalog files it as a status because the controller's own menus set it another way or not at
+all, yet some controllers act on a write to it -- the party and economy bytes of older ones do.
+Nothing in the catalog says which, so the user names the value in the `writable` section and
+gets a select with the catalog's own names, or a switch -- for named values with an `on_value`,
+for an on/off bit as it is -- next to the reading, which stays as it is.
+
 A thermostat or water heater is assembled from existing entities the same way: a setpoint, an
 operating-mode select whose values the user maps to Home Assistant's modes, and optionally a
 current temperature from any sensor. The catalog cannot say which value plays which role or which
@@ -36,9 +43,10 @@ from typing import Any
 CUSTOM_DEVICE = "custom"
 # Sections of the file, one per kind of custom entity.
 SECTION_ONOFF = "onoff"
+SECTION_WRITABLE = "writable"
 SECTION_CLIMATE = "climate"
 SECTION_WATER_HEATER = "water_heater"
-SECTIONS = (SECTION_ONOFF, SECTION_CLIMATE, SECTION_WATER_HEATER)
+SECTIONS = (SECTION_ONOFF, SECTION_WRITABLE, SECTION_CLIMATE, SECTION_WATER_HEATER)
 # The saved settings: not a list of entities but one mapping, see parse_settings().
 SECTION_SETTINGS = "settings"
 # The save before the latest one: kept when a new save replaces it, and never more than one.
@@ -138,6 +146,67 @@ def onoff_unique_id(stable_id: str, item_id: str) -> str:
     return f"{stable_id}_{item_id}_onoff"
 
 
+def writable_readings(profile: Any) -> list[tuple[str, dict[str, Any]]]:
+    """Every reading that can be made writable, as (platform, item) pairs.
+
+    A sensor the catalog names the values of, and a binary sensor, whose two values need no
+    names. Any other reading has no set of values to offer, and no range that says what may be
+    written.
+    """
+    found = [
+        ("sensors", item)
+        for item in getattr(profile, "sensors", None) or []
+        if isinstance(item.get("options"), dict) and len(item["options"]) >= 2
+    ]
+    found += [
+        ("binary_sensors", item)
+        for item in getattr(profile, "binary_sensors", None) or []
+    ]
+    return found
+
+
+def find_reading(profile: Any, item_id: str) -> dict[str, Any] | None:
+    """The reading with this id that can be made writable, or None if the profile lacks it."""
+    for _platform, item in writable_readings(profile):
+        if item["id"] == item_id:
+            return item
+    return None
+
+
+def writable_unique_id(stable_id: str, item_id: str, platform: str) -> str:
+    """A writable entity's unique id: its source's, marked with what it became.
+
+    The kind is part of it, so an entry changed from select to switch is a new entity and the
+    other one is removed, rather than one registry entry left behind in the wrong domain.
+    """
+    return f"{stable_id}_{item_id}_writable_{platform}"
+
+
+def writable_entity(
+    stable_id: str,
+    item: dict[str, Any],
+    value: str,
+    on: int | None,
+    name: str | None,
+) -> dict[str, Any]:
+    """A writable entity of a reading, as the platforms and the file take it.
+
+    Named values: with `on` a switch that writes that raw value and the other one; without, a
+    select of the catalog's names. An on/off bit: a switch that writes 1 and 0.
+    """
+    platform = "select" if on is None and "options" in item else "switch"
+    return {
+        "source": item["id"],
+        "platform": platform,
+        "item": item,
+        "unique_id": writable_unique_id(stable_id, item["id"], platform),
+        KEY_VALUE: value,
+        KEY_ON: on,
+        KEY_DEVICE_CLASS: None,
+        KEY_NAME: (name or "").strip() or item["name"],
+    }
+
+
 def is_on(label: Any, item: dict[str, Any], on_value: int) -> bool | None:
     """Whether the published label is the state chosen as "on"; None before the first read."""
     if label is None:
@@ -210,6 +279,8 @@ def parse_file(raw: Any) -> tuple[dict[str, list[dict[str, Any]]], list[str], bo
             continue
         if name == SECTION_ONOFF:
             entries, found = _parse_onoff(content)
+        elif name == SECTION_WRITABLE:
+            entries, found = _parse_onoff(content, SECTION_WRITABLE, on_required=False)
         else:
             entries, found = _parse_assembled(name, content)
         sections[name] = entries
@@ -346,7 +417,7 @@ def is_custom_unique_id(stable_id: str, unique_id: str) -> bool:
     if not unique_id.startswith(f"{stable_id}_"):
         return False
     rest = unique_id[len(stable_id) + 1 :]
-    return rest.endswith("_onoff") or any(
+    return rest.endswith(("_onoff", "_writable_select", "_writable_switch")) or any(
         rest.startswith(f"{section}_")
         for section in (SECTION_CLIMATE, SECTION_WATER_HEATER)
     )
@@ -358,13 +429,19 @@ def assembled_unique_id(stable_id: str, section: str, target: str) -> str:
     return f"{stable_id}_{section}_{slug}"
 
 
-def _parse_onoff(raw: list[Any]) -> tuple[list[dict[str, Any]], list[str]]:
-    """The entries of the onoff section. Problems name the entry by position, from 1."""
+def _parse_onoff(
+    raw: list[Any], section: str = SECTION_ONOFF, on_required: bool = True
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """The entries of the onoff or the writable section, which have the same keys.
+
+    A writable entry may leave `on_value` out: it is then a select. Problems name the entry by
+    position, from 1.
+    """
     entries: list[dict[str, Any]] = []
     problems: list[str] = []
     seen: set[str] = set()
     for pos, item in enumerate(raw, start=1):
-        where = f"onoff entry {pos}"
+        where = f"{section} entry {pos}"
         if not isinstance(item, dict):
             problems.append(f"{where}: not a mapping")
             continue
@@ -374,7 +451,9 @@ def _parse_onoff(raw: list[Any]) -> tuple[list[dict[str, Any]], list[str]]:
             continue
         value = value.strip()
         on = item.get(KEY_ON)
-        if isinstance(on, bool) or not isinstance(on, int):
+        if on is None and not on_required:
+            pass
+        elif isinstance(on, bool) or not isinstance(on, int):
             problems.append(f"{where} ({value}): 'on_value' must be a whole number")
             continue
         if value in seen:
@@ -404,12 +483,14 @@ def render_file(
     climate: list[dict[str, Any]] | None = None,
     water_heater: list[dict[str, Any]] | None = None,
     saved: list[str] | None = None,
+    writable: list[dict[str, Any]] | None = None,
 ) -> str:
     """The file's text: a header that explains the format, then each section.
 
     An on/off entry may carry `on_label` and `other` (the other raw value and its label) for
-    the comment that says what the numbers mean. `saved` are the lines of the saved values,
-    if the controller has any (render_settings), which follow the custom entities.
+    the comment that says what the numbers mean, a writable entry without `on_value` its
+    `labels` (raw value -> name). `saved` are the lines of the saved values, if the controller
+    has any (render_settings), which follow the custom entities.
     """
     lines = [
         f"# OptoV custom entities for {title}.",
@@ -420,6 +501,15 @@ def render_file(
         "#   on_value:     the raw value that counts as on",
         "#   device_class: " + ", ".join(BINARY_DEVICE_CLASSES) + " (readings)",
         "#                 " + ", ".join(SWITCH_DEVICE_CLASSES) + " (settings)",
+        "#   name:         name of the new entity (optional)",
+        "#",
+        "# writable: a reading that is written all the same. The catalog lists it as a",
+        "#   status only; whether the controller acts on a write is for you to try. The",
+        "#   reading stays, the new entity comes next to it.",
+        "#   value:        entity id of the reading: a sensor with named values, or a",
+        "#                 binary sensor, which becomes a switch",
+        "#   on_value:     for a sensor: with it a switch, on at this raw value (two",
+        "#                 states only); without it a select of the catalog's names",
         "#   name:         name of the new entity (optional)",
         "#",
         "# climate: a thermostat, water_heater: a water heater, assembled from entities",
@@ -446,18 +536,11 @@ def render_file(
         f"{SECTION_ONOFF}:" + ("" if onoff else " []"),
     ]
     for entry in onoff:
-        comment = ""
-        if entry.get("on_label") is not None:
-            comment = f"  # {entry['on_label']}"
-            if entry.get("other") is not None:
-                other_value, other_label = entry["other"]
-                comment += f" (other: {other_value} = {other_label})"
-        lines.append(f"  - {KEY_VALUE}: {entry[KEY_VALUE]}")
-        lines.append(f"    {KEY_ON}: {entry[KEY_ON]}{comment}")
-        if entry.get(KEY_DEVICE_CLASS):
-            lines.append(f"    {KEY_DEVICE_CLASS}: {entry[KEY_DEVICE_CLASS]}")
-        if entry.get(KEY_NAME):
-            lines.append(f"    {KEY_NAME}: {_quote(entry[KEY_NAME])}")
+        lines.extend(_render_onoff(entry))
+    lines.append("")
+    lines.append(f"{SECTION_WRITABLE}:" + ("" if writable else " []"))
+    for entry in writable or []:
+        lines.extend(_render_onoff(entry))
     for section, entries in (
         (SECTION_CLIMATE, climate or []),
         (SECTION_WATER_HEATER, water_heater or []),
@@ -471,16 +554,46 @@ def render_file(
     return "\n".join(lines) + "\n"
 
 
+def _render_onoff(entry: dict[str, Any]) -> list[str]:
+    """The lines of an onoff or writable entry, with what its raw values mean as comments."""
+    value_comment = on_comment = ""
+    if entry.get("on_label") is not None:
+        on_comment = f"  # {entry['on_label']}"
+        if entry.get("other") is not None:
+            other_value, other_label = entry["other"]
+            on_comment += f" (other: {other_value} = {other_label})"
+    elif entry.get("labels"):
+        value_comment = "  # " + ", ".join(
+            f"{raw} = {label}" for raw, label in sorted(entry["labels"].items())
+        )
+    lines = [f"  - {KEY_VALUE}: {entry[KEY_VALUE]}{value_comment}"]
+    if entry.get(KEY_ON) is not None:
+        lines.append(f"    {KEY_ON}: {entry[KEY_ON]}{on_comment}")
+    if entry.get(KEY_DEVICE_CLASS):
+        lines.append(f"    {KEY_DEVICE_CLASS}: {entry[KEY_DEVICE_CLASS]}")
+    if entry.get(KEY_NAME):
+        lines.append(f"    {KEY_NAME}: {_quote(entry[KEY_NAME])}")
+    return lines
+
+
 SETTING_PLATFORMS = ("numbers", "selects", "switches", "dates")
 
 
 def settings_items(profile: Any) -> dict[str, tuple[str, dict[str, Any]]]:
-    """Everything writable on the controller, by datapoint id, as (platform, item)."""
-    return {
+    """Everything writable on the controller, by datapoint id, as (platform, item).
+
+    The settings the display rules hide are among them, marked `not_shown`: they have no
+    entity, and the controller holds a value for them all the same.
+    """
+    found = {
         item["id"]: (platform, item)
         for platform in SETTING_PLATFORMS
         for item in getattr(profile, platform)
     }
+    for platform, items in (getattr(profile, "not_shown", None) or {}).items():
+        for item in items:
+            found.setdefault(item["id"], (platform, {**item, "not_shown": True}))
+    return found
 
 
 def restored_by_default(platform: str, item: dict[str, Any]) -> bool:
@@ -489,10 +602,11 @@ def restored_by_default(platform: str, item: dict[str, Any]) -> bool:
     A number or select a menu of the controller lists, and a one-bit switch the catalog files
     as configuration, are settings. A switch outside the configuration pages -- party mode, a
     one-off hot water run -- is a state of the moment and setting it back starts or stops
-    something; a date is a holiday; and for a datapoint no menu lists nothing says what it is
-    for. Those are saved and shown like the rest, and left for the user to tick.
+    something; a date is a holiday; for a datapoint no menu lists nothing says what it is
+    for; and one the display rules hide belongs to something not fitted or not switched on.
+    Those are saved and shown like the rest, and left for the user to tick.
     """
-    if item.get("unlisted") or platform == "dates":
+    if item.get("unlisted") or item.get("not_shown") or platform == "dates":
         return False
     return platform != "switches" or bool(item.get("entity_category"))
 
