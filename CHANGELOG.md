@@ -10,6 +10,12 @@ commits.
 
 ## [Unreleased]
 
+### Fixed
+- Setup on Home Assistant 2026.12 no longer stalls for several seconds, and the log no longer
+  fills with `DeviceInfo` deprecation warnings: device information is no longer read or
+  changed like a dictionary. On the development controller setup went from 12 to 6 seconds,
+  and Home Assistant stays responsive during it.
+
 ## [0.11.0] - 2026-12-08
 
 ### Added

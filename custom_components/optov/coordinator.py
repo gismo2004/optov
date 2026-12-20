@@ -296,6 +296,7 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # is not asked of the registry again on every cycle.
         self._absent_by_hand: set[str] = set()
         self.device_info: DeviceInfo | None = None
+        self._device_fields: dict[str, Any] | None = None
         self.schedules: dict[str, dict[str, list[dict[str, Any]]]] = {}
         # When each programme was last read from the controller (ISO time), shown on its
         # entity. Programmes change almost only through this integration, so they are read
@@ -503,15 +504,16 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # The product description is the model, and the code that identifies the variant is
         # the model id, which is what those two fields are for. Neither affects entity ids;
         # those come from the profile's model code. See profiles.stable_object_id.
-        self.device_info = DeviceInfo(
-            identifiers={(DOMAIN, self.stable_id)},
-            translation_key="controller",
-            manufacturer="Viessmann",
-            model=self.profile.device_name,
-            model_id=self.profile.model,
-            sw_version=self.profile.sw_version,
-            configuration_url=f"http://{host}" if host else None,
-        )
+        self._device_fields = {
+            "identifiers": {(DOMAIN, self.stable_id)},
+            "translation_key": "controller",
+            "manufacturer": "Viessmann",
+            "model": self.profile.device_name,
+            "model_id": self.profile.model,
+            "sw_version": self.profile.sw_version,
+            "configuration_url": f"http://{host}" if host else None,
+        }
+        self.device_info = DeviceInfo(**self._device_fields)
 
         # One entry per weekly programme, filled by the first read.
         for programme in self.profile.schedules:
@@ -573,23 +575,31 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.profile.model, circuits.get(circuit) if circuit else None, name
         )
 
-    def _sub_device(self, suffix: str, **extra: Any) -> DeviceInfo:
-        """A device under the controller, with the controller's product, variant and software."""
-        info: DeviceInfo = DeviceInfo(
-            identifiers={(DOMAIN, f"{self.stable_id}_{suffix}")},
-            manufacturer="Viessmann",
-            model=self.profile.device_name,
-            model_id=self.profile.model,
-            sw_version=self.profile.sw_version,
+    def _sub_device_fields(self, suffix: str, **extra: Any) -> dict[str, Any]:
+        """The fields of a device under the controller: its product, variant and software.
+
+        Kept as a plain dict next to the DeviceInfo built from it: the registry calls in
+        __init__ need to read and pass on single fields, and a DeviceInfo is not read by key.
+        """
+        fields: dict[str, Any] = {
+            "identifiers": {(DOMAIN, f"{self.stable_id}_{suffix}")},
+            "manufacturer": "Viessmann",
+            "model": self.profile.device_name,
+            "model_id": self.profile.model,
+            "sw_version": self.profile.sw_version,
             **extra,
-        )
+        }
         parent_dev = dr.async_get(self.hass).async_get_device_by_identifier(
             (DOMAIN, self.stable_id),
             self.config_entry.entry_id,
         )
         if parent_dev:
-            info["via_device_id"] = parent_dev.id
-        return info
+            fields["via_device_id"] = parent_dev.id
+        return fields
+
+    def _sub_device(self, suffix: str, **extra: Any) -> DeviceInfo:
+        """A device under the controller, with the controller's product, variant and software."""
+        return DeviceInfo(**self._sub_device_fields(suffix, **extra))
 
     def get_unlisted_device_info(self) -> DeviceInfo | None:
         """The "uncategorized" sub-device: what the controller's menus do not list."""
@@ -607,24 +617,34 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """The sub-device holding the custom entities the user added, next to the circuits."""
         return self._sub_device("custom", translation_key="custom")
 
-    def get_device_info(self, circuit: str | None = None) -> DeviceInfo | None:
-        """The controller's device, or the sub-device of one of its circuits.
+    def device_fields(self, circuit: str | None = None) -> dict[str, Any] | None:
+        """The fields of the controller's device, or of the sub-device of one of its circuits.
 
         A circuit's name comes from the catalog's circuit labels, in the catalog language.
         """
         if not circuit:
-            return self.device_info
+            return self._device_fields
         host = self.config_entry.data.get(CONF_HOST, "")
         # The circuit alone as the name. The parent's name is prepended by Home Assistant
         # through via_device, and the model is the controller's product and variant.
-        return self._sub_device(
+        return self._sub_device_fields(
             circuit,
             name=self.profile.circuits.get(circuit, circuit),
             configuration_url=f"http://{host}" if host else None,
         )
 
-    def get_gateway_device_info(self) -> DeviceInfo:
-        """Return DeviceInfo for the Optolink Gateway/Interface device."""
+    def get_device_info(self, circuit: str | None = None) -> DeviceInfo | None:
+        """The controller's device, or the sub-device of one of its circuits."""
+        if not circuit:
+            return self.device_info
+        return DeviceInfo(**self.device_fields(circuit))
+
+    def device_identifier(self, circuit: str | None = None) -> tuple[str, str]:
+        """The identifier of the controller's device, or of one of its circuits' sub-device."""
+        return (DOMAIN, f"{self.stable_id}_{circuit}" if circuit else self.stable_id)
+
+    def gateway_device_fields(self) -> dict[str, Any]:
+        """The fields of the Optolink Gateway/Interface device."""
         host = self.config_entry.data.get(CONF_HOST, "")
         esp_info = self.client.esphome_info
         sw_ver = getattr(esp_info, "esphome_version", None)
@@ -636,15 +656,21 @@ class OptolinkCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # The name is the one this integration invents rather than reads from the catalog, so
         # it comes from translations/<language>.json and follows the Home Assistant language,
         # not the catalog language chosen for datapoint names.
-        return DeviceInfo(
-            identifiers={(DOMAIN, f"{self.stable_id}_gateway")},
-            translation_key="gateway",
-            manufacturer="ESPHome",
-            model=model,
-            sw_version=sw_ver,
-            connections=connections,
-            configuration_url=f"http://{host}" if host else None,
-        )
+        fields: dict[str, Any] = {
+            "identifiers": {(DOMAIN, f"{self.stable_id}_gateway")},
+            "translation_key": "gateway",
+            "manufacturer": "ESPHome",
+            "model": model,
+            "sw_version": sw_ver,
+            "configuration_url": f"http://{host}" if host else None,
+        }
+        if connections:
+            fields["connections"] = connections
+        return fields
+
+    def get_gateway_device_info(self) -> DeviceInfo:
+        """Return DeviceInfo for the Optolink Gateway/Interface device."""
+        return DeviceInfo(**self.gateway_device_fields())
 
     @property
     def stable_id(self) -> str:

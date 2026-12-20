@@ -527,7 +527,7 @@ def _async_reconcile_registry(
     # the catalog now yields a better name than when they were created; Home Assistant takes
     # a device's name from the first registration only.
     for circuit in [None, *profile.circuits]:
-        info = coordinator.get_device_info(circuit)
+        info = coordinator.device_fields(circuit)
         if not info:
             continue
         dev = device_reg.async_get_or_create(config_entry_id=entry.entry_id, **info)
@@ -535,7 +535,7 @@ def _async_reconcile_registry(
         if wanted and dev.name != wanted and dev.name_by_user is None:
             device_reg.async_update_device(dev.id, name=wanted, model=info.get("model"))
 
-    gateway_info = coordinator.get_gateway_device_info()
+    gateway_info = coordinator.gateway_device_fields()
     gateway = device_reg.async_get_or_create(
         config_entry_id=entry.entry_id, **gateway_info
     )
@@ -596,15 +596,13 @@ def _async_reconcile_registry(
         if reg_entry.entity_category != item.get("entity_category"):
             updates["entity_category"] = item.get("entity_category")
         # A datapoint that moved between circuits follows its circuit's device.
-        info = coordinator.get_device_info(item.get("circuit"))
-        if info:
-            # Identifiers are not unique across config entries, so the lookup has to be
-            # scoped to this one.
-            device = device_reg.async_get_device_by_identifier(
-                next(iter(info["identifiers"])), entry.entry_id
-            )
-            if device and reg_entry.device_id != device.id:
-                updates["device_id"] = device.id
+        # Identifiers are not unique across config entries, so the lookup has to be scoped
+        # to this one.
+        device = device_reg.async_get_device_by_identifier(
+            coordinator.device_identifier(item.get("circuit")), entry.entry_id
+        )
+        if device and reg_entry.device_id != device.id:
+            updates["device_id"] = device.id
         if updates:
             entity_reg.async_update_entity(reg_entry.entity_id, **updates)
 
