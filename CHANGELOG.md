@@ -10,6 +10,8 @@ commits.
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-20
+
 ### Fixed
 - Setup on Home Assistant 2026.12 no longer stalls for several seconds, and the log no longer
   fills with `DeviceInfo` deprecation warnings: device information is no longer read or
@@ -417,7 +419,8 @@ Vitotronic 200 WO1A, over P300.
 - A controller whose hardware index the catalog never saw is still placed by its software
   index when every variant of its System ID shares one hardware index.
 
-[Unreleased]: https://github.com/gismo2004/optov/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/gismo2004/optov/compare/v0.11.1...HEAD
+[0.11.1]: https://github.com/gismo2004/optov/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/gismo2004/optov/compare/v0.10.4...v0.11.0
 [0.10.4]: https://github.com/gismo2004/optov/compare/v0.10.3...v0.10.4
 [0.10.3]: https://github.com/gismo2004/optov/compare/v0.10.2...v0.10.3
